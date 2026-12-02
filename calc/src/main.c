@@ -86,8 +86,8 @@ static bool shift = false;
 static usb_interface_t const *interfaces[] = { &usb_ff_bulk, NULL };
 static bool pc_ready = false;   /* The PC server said hello */
 static bool busy = false;       /* Waiting for an answer */
-static bool need_restart = false;
 static bool video = true;
+static int volatile tick = 0;   /* Set by a 20 Hz timer */
 static bool usb_was_open = false;
 static int ticks = 0, busy_since = 0;
 
@@ -161,30 +161,85 @@ static void rewrap(void)
 // USB messages
 //---
 
-/* Send an fxlink message made of up to two buffers. Never blocks for long:
-   if the PC does not read, the write times out and the link is restarted. */
-static bool send_msg(char const *type, char const *app,
-	void const *d1, int s1, void const *d2, int s2)
+/* Outgoing messages go one at a time and fully asynchronously.
+
+   gint's usb_write_sync_timeout() / usb_commit_sync_timeout() must not be
+   used here: on timeout they return but leave the transfer running, with a
+   completion callback that writes to a variable on the stack of the function
+   that already returned. When a PC finally reads the data, that write
+   corrupts the stack and crashes the calculator. usb_close() also waits for
+   such a transfer forever.
+
+   Instead, each message is copied to a static buffer and sent with
+   usb_write_async() + usb_commit_async(), whose completion flag is static. A
+   message that the PC does not read simply stays pending (the status bar
+   shows "PC?") until a server reads the USB again; nothing is abandoned. */
+
+enum { TX_IDLE, TX_WRITING, TX_COMMITTING };
+static int tx_stage = TX_IDLE;
+static int volatile tx_flag = 0;
+static int tx_since = 0;              /* Tick when the pending message started */
+static uint8_t tx_buf[44 + 12 + 1024] __attribute__((aligned(4)));
+
+/* Advance the pending message, if any */
+static void tx_pump(void)
 {
-	if(!usb_is_open() || !pc_ready || need_restart)
+	if(tx_stage == TX_WRITING && tx_flag) {
+		tx_flag = 0;
+		int rc = usb_commit_async(usb_ff_bulk_output(),
+			GINT_CALL_SET(&tx_flag));
+		if(rc == 0) tx_stage = TX_COMMITTING;
+		else if(rc == USB_BUSY) tx_flag = 1;      /* Try again later */
+		else tx_stage = TX_IDLE;
+	}
+	else if(tx_stage == TX_COMMITTING && tx_flag) {
+		tx_flag = 0;
+		tx_stage = TX_IDLE;
+	}
+}
+
+static bool tx_busy(void)
+{
+	tx_pump();
+	return tx_stage != TX_IDLE;
+}
+
+/* Send an fxlink message made of up to two buffers. Video frames are dropped
+   when the previous message is still in flight; other messages wait for it a
+   little (without ever abandoning it). */
+static bool send_msg(char const *type, char const *app,
+	void const *d1, int s1, void const *d2, int s2, bool important)
+{
+	if(!usb_is_open() || !pc_ready)
 		return false;
+
+	int hsize = sizeof(usb_fxlink_header_t);
+	if(hsize + s1 + s2 > (int)sizeof tx_buf)
+		return false;
+
+	if(tx_busy()) {
+		if(!important) return false;
+		timeout_t tm = timeout_make_ms(500);
+		while(tx_busy() && !timeout_elapsed(&tm))
+			sleep_us(1000);
+		if(tx_busy()) return false;
+	}
 
 	usb_fxlink_header_t h;
 	if(!usb_fxlink_fill_header(&h, app, type, s1 + s2))
 		return false;
+	memcpy(tx_buf, &h, hsize);
+	if(s1 > 0) memcpy(tx_buf + hsize, d1, s1);
+	if(s2 > 0) memcpy(tx_buf + hsize + s1, d2, s2);
 
-	int pipe = usb_ff_bulk_output();
-	timeout_t tm = timeout_make_ms(400);
-	int rc = usb_write_sync_timeout(pipe, &h, sizeof h, false, &tm);
-	if(!rc && s1 > 0) rc = usb_write_sync_timeout(pipe, d1, s1, false, &tm);
-	if(!rc && s2 > 0) rc = usb_write_sync_timeout(pipe, d2, s2, false, &tm);
-	if(!rc) rc = usb_commit_sync_timeout(pipe, &tm);
-
-	if(rc) {
-		pc_ready = false;
-		need_restart = true;
+	tx_flag = 0;
+	int rc = usb_write_async(usb_ff_bulk_output(), tx_buf, hsize + s1 + s2,
+		false, GINT_CALL_SET(&tx_flag));
+	if(rc != 0)
 		return false;
-	}
+	tx_stage = TX_WRITING;
+	tx_since = ticks;
+	tx_pump();
 	return true;
 }
 
@@ -192,19 +247,19 @@ static bool send_msg(char const *type, char const *app,
 static bool send_text(char const *type, char const *text, int size)
 {
 	if(size == 0) size = strlen(text);
-	return send_msg(type, APP, text, size, NULL, 0);
+	return send_msg(type, APP, text, size, NULL, 0, true);
 }
 
 /* dupdate() hook: stream every frame to the PC (live view) */
 static void video_hook(void)
 {
-	if(!video || !pc_ready || !usb_is_open() || need_restart)
+	if(!video || !pc_ready || !usb_is_open())
 		return;
 	usb_fxlink_image_t sub;
 	sub.width = to_le32(DWIDTH);
 	sub.height = to_le32(DHEIGHT);
 	sub.pixel_format = to_le32(USB_FXLINK_IMAGE_MONO);
-	send_msg("video", "fxlink", &sub, sizeof sub, gint_vram, 1024);
+	send_msg("video", "fxlink", &sub, sizeof sub, gint_vram, 1024, false);
 }
 
 static void finish_answer(void)
@@ -297,12 +352,18 @@ static bool poll_usb(void)
 	return changed;
 }
 
-static void restart_usb(void)
+/* The PC stopped reading (server closed): stop sending until its next hello.
+   The pending message stays queued and leaves as soon as a server reads. */
+static bool check_stall(void)
 {
-	need_restart = false;
+	if(!pc_ready || !tx_busy() || ticks - tx_since < 20)
+		return false;
 	pc_ready = false;
-	usb_close();
-	usb_open(interfaces, GINT_CALL_NULL);
+	if(busy) {
+		busy = false;
+		log_append(" [PC deconnecte]\n\n", -1);
+	}
+	return true;
 }
 
 //---
@@ -457,7 +518,17 @@ static void show_help(void)
 		for(int i = 1; lines[base + i]; i++)
 			dtext(0, 1 + i * 7, C_BLACK, lines[base + i]);
 		dupdate();
-		key_event_t ev = getkey_opt(GETKEY_NONE, NULL);
+		/* Keep reading the USB while the help is shown, so that the PC
+		   never waits on us */
+		key_event_t ev;
+		do {
+			tick = 0;
+			ev = getkey_opt(GETKEY_NONE, &tick);
+			if(ev.type == KEYEV_NONE) {
+				ticks++;
+				poll_usb();
+			}
+		} while(ev.type != KEYEV_DOWN);
 		if(ev.key == KEY_EXIT) break;
 		page++;
 	}
@@ -627,6 +698,14 @@ static void handle_key(key_event_t ev)
 		new_chat();
 		break;
 	case KEY_MENU:
+		/* usb_close() waits for pending transfers: never call it while a
+		   message waits for the PC, it would freeze */
+		if(tx_busy()) {
+			log_append("[USB occupe: lance calcia_server.py puis "
+				"reessaie MENU]\n\n", -1);
+			follow = true;
+			break;
+		}
 		/* Give the USB module back to the OS while in the main menu */
 		usb_close();
 		pc_ready = false;
@@ -685,7 +764,6 @@ int main(void)
 	usb_open(interfaces, GINT_CALL_NULL);
 
 	/* 20 Hz tick: poll USB, animate, blink the cursor */
-	static volatile int tick = 0;
 	int timer = timer_configure(TIMER_ANY, 50000, GINT_CALL_SET(&tick));
 	if(timer >= 0) timer_start(timer);
 
@@ -714,10 +792,7 @@ int main(void)
 				log_append(" [delai depasse]\n\n", -1);
 				dirty = true;
 			}
-		}
-		if(need_restart) {
-			restart_usb();
-			dirty = true;
+			if(check_stall()) dirty = true;
 		}
 	}
 
