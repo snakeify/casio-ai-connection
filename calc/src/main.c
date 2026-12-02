@@ -1,0 +1,725 @@
+/* CalcIA - talk to an AI from a Casio Graph 35+E II, tethered over USB.
+
+   The calculator has no network at all. Every question travels through the
+   USB cable to host/calcia_server.py on the PC, which asks Claude Code and
+   streams the answer back. Unplug the cable and there is no AI: that is the
+   point of this proof of concept (no use in an exam room).
+
+   USB uses gint's fxlink bulk interface (vendor class 0xff/0x77):
+     calc -> PC   calcia/hello  calcia/ask  calcia/reset  calcia/cancel
+                  fxlink/video  (copy of the screen after every dupdate())
+     PC -> calc   calcia/hello  calcia/chunk  calcia/done  calcia/error
+
+   Keys
+     ALPHA / F2   input mode: abc -> ABC -> 123
+     SHIFT        next key only: other case (abc/ABC) or a letter (123)
+     EXE / F6     send          DEL      delete       AC/ON  clear line
+     LEFT/RIGHT   move cursor   UP/DOWN  scroll       EXIT   cancel/clear
+     F1 help      F3 video on/off      F5 new chat    MENU   main menu */
+
+#include <gint/display.h>
+#include <gint/keyboard.h>
+#include <gint/usb.h>
+#include <gint/usb-ff-bulk.h>
+#include <gint/timer.h>
+#include <gint/clock.h>
+#include <gint/gint.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#define APP          "calcia"
+#define HELLO_TEXT   "CalcIA 1.0 Graph35+E II"
+
+/* The SH4 is big-endian, USB/fxlink is little-endian */
+static uint32_t to_le32(uint32_t x)
+{
+	return ((x & 0xff) << 24) | ((x & 0xff00) << 8) |
+	       ((x >> 8) & 0xff00) | (x >> 24);
+}
+
+//---
+// Screen geometry (font5x7: 5 px glyphs + 1 px spacing, 8 px per line)
+//---
+
+#define CHAR_W   6
+#define LINE_H   8
+#define COLS     21
+#define CHAT_Y0  9
+
+//---
+// State
+//---
+
+/* The static RAM region of fx-9860G add-ins only holds a few kB: the large
+   buffers below live on the heap, allocated once in main(). */
+
+/* Conversation log, a rolling text buffer */
+#define LOG_SIZE 6144
+static char *log_buf;
+static int log_len = 0;
+
+/* Word-wrapped view of the log */
+#define MAX_LINES 2048
+static uint16_t *line_start;
+static uint8_t *line_len;
+
+/* Incoming USB message contents */
+#define RX_SIZE 1024
+static char *rx_buf;
+static int line_count = 0;
+static bool wrap_dirty = true;
+static int scroll = 0;        /* First visible line */
+static bool follow = true;    /* Keep the view at the bottom */
+
+/* Input line */
+#define INPUT_MAX 240
+static char input[INPUT_MAX + 1];
+static int input_len = 0, cursor = 0;
+
+enum { MODE_LOWER, MODE_UPPER, MODE_NUM };
+static int mode = MODE_LOWER;
+static bool shift = false;
+
+/* Link */
+static usb_interface_t const *interfaces[] = { &usb_ff_bulk, NULL };
+static bool pc_ready = false;   /* The PC server said hello */
+static bool busy = false;       /* Waiting for an answer */
+static bool need_restart = false;
+static bool video = true;
+static bool usb_was_open = false;
+static int ticks = 0, busy_since = 0;
+
+//---
+// Conversation log
+//---
+
+static void log_append(char const *s, int n)
+{
+	if(n < 0) n = strlen(s);
+	if(n > LOG_SIZE / 2) {
+		s += n - LOG_SIZE / 2;
+		n = LOG_SIZE / 2;
+	}
+	if(log_len + n > LOG_SIZE) {
+		/* Drop the oldest text, cutting at a line boundary if possible */
+		int drop = log_len + n - LOG_SIZE + LOG_SIZE / 4;
+		if(drop > log_len) drop = log_len;
+		char *nl = memchr(log_buf + drop, '\n', log_len - drop);
+		if(nl) drop = nl - log_buf + 1;
+		memmove(log_buf, log_buf + drop, log_len - drop);
+		log_len -= drop;
+	}
+	for(int i = 0; i < n; i++) {
+		char c = s[i];
+		if(c == '\r') continue;
+		if(c == '\t') c = ' ';
+		if(c != '\n' && (c < 32 || c > 126)) c = '?';
+		log_buf[log_len++] = c;
+	}
+	wrap_dirty = true;
+}
+
+static void log_clear(void)
+{
+	log_len = 0;
+	scroll = 0;
+	follow = true;
+	wrap_dirty = true;
+}
+
+static void rewrap(void)
+{
+	line_count = 0;
+	int i = 0;
+	while(i < log_len && line_count < MAX_LINES) {
+		int start = i, len = 0, last_space = -1;
+		while(i < log_len && log_buf[i] != '\n' && len < COLS) {
+			if(log_buf[i] == ' ') last_space = len;
+			i++, len++;
+		}
+		if(i < log_len && log_buf[i] == '\n') {
+			i++;
+		}
+		else if(len == COLS && i < log_len && log_buf[i] == ' ') {
+			i++;
+		}
+		else if(len == COLS && i < log_len && last_space > 0) {
+			/* Break the line at the last space, not inside a word */
+			i = start + last_space + 1;
+			len = last_space;
+		}
+		line_start[line_count] = start;
+		line_len[line_count] = len;
+		line_count++;
+	}
+	wrap_dirty = false;
+}
+
+//---
+// USB messages
+//---
+
+/* Send an fxlink message made of up to two buffers. Never blocks for long:
+   if the PC does not read, the write times out and the link is restarted. */
+static bool send_msg(char const *type, char const *app,
+	void const *d1, int s1, void const *d2, int s2)
+{
+	if(!usb_is_open() || !pc_ready || need_restart)
+		return false;
+
+	usb_fxlink_header_t h;
+	if(!usb_fxlink_fill_header(&h, app, type, s1 + s2))
+		return false;
+
+	int pipe = usb_ff_bulk_output();
+	timeout_t tm = timeout_make_ms(400);
+	int rc = usb_write_sync_timeout(pipe, &h, sizeof h, false, &tm);
+	if(!rc && s1 > 0) rc = usb_write_sync_timeout(pipe, d1, s1, false, &tm);
+	if(!rc && s2 > 0) rc = usb_write_sync_timeout(pipe, d2, s2, false, &tm);
+	if(!rc) rc = usb_commit_sync_timeout(pipe, &tm);
+
+	if(rc) {
+		pc_ready = false;
+		need_restart = true;
+		return false;
+	}
+	return true;
+}
+
+/* size 0 means strlen(text) */
+static bool send_text(char const *type, char const *text, int size)
+{
+	if(size == 0) size = strlen(text);
+	return send_msg(type, APP, text, size, NULL, 0);
+}
+
+/* dupdate() hook: stream every frame to the PC (live view) */
+static void video_hook(void)
+{
+	if(!video || !pc_ready || !usb_is_open() || need_restart)
+		return;
+	usb_fxlink_image_t sub;
+	sub.width = to_le32(DWIDTH);
+	sub.height = to_le32(DHEIGHT);
+	sub.pixel_format = to_le32(USB_FXLINK_IMAGE_MONO);
+	send_msg("video", "fxlink", &sub, sizeof sub, gint_vram, 1024);
+}
+
+static void finish_answer(void)
+{
+	busy = false;
+	log_append("\n\n", 2);
+}
+
+static void handle_message(usb_fxlink_header_t const *h)
+{
+	char *buf = rx_buf;
+	int size = h->size, kept = 0, got = 0;
+	int pipe = usb_ff_bulk_input();
+	timeout_t tm = timeout_make_ms(2000);
+
+	/* Read the whole message; keep what fits in the buffer */
+	while(got < size) {
+		int rc;
+		if(kept < RX_SIZE) {
+			int want = size - got;
+			if(want > RX_SIZE - kept) want = RX_SIZE - kept;
+			rc = usb_read_sync_timeout(pipe, buf + kept, want, false,
+				&tm);
+			if(rc > 0) kept += rc;
+		}
+		else {
+			char trash[256];
+			int want = size - got;
+			if(want > (int)sizeof trash) want = sizeof trash;
+			rc = usb_read_sync_timeout(pipe, trash, want, false, &tm);
+		}
+		if(rc <= 0) {
+			usb_fxlink_drop_transaction();
+			return;
+		}
+		got += rc;
+	}
+
+	if(strncmp(h->application, APP, 16) != 0)
+		return;
+
+	if(!strncmp(h->type, "hello", 16)) {
+		pc_ready = true;
+		if(busy) {
+			busy = false;
+			log_append("[PC redemarre]\n\n", -1);
+		}
+		send_text("hello", HELLO_TEXT, 0);
+	}
+	else if(!strncmp(h->type, "chunk", 16)) {
+		log_append(buf, kept);
+		busy_since = ticks;
+	}
+	else if(!strncmp(h->type, "done", 16)) {
+		if(busy) finish_answer();
+	}
+	else if(!strncmp(h->type, "error", 16)) {
+		log_append("[Erreur] ", -1);
+		log_append(buf, kept);
+		finish_answer();
+	}
+}
+
+/* Process incoming messages; returns true if anything changed */
+static bool poll_usb(void)
+{
+	bool changed = false;
+	bool open = usb_is_open();
+
+	if(open != usb_was_open) {
+		usb_was_open = open;
+		changed = true;
+		if(!open) {
+			pc_ready = false;
+			if(busy) {
+				busy = false;
+				log_append("[USB debranche]\n\n", -1);
+			}
+		}
+	}
+	if(!open) return changed;
+
+	usb_fxlink_header_t h;
+	int n = 0;
+	while(n < 16 && usb_fxlink_handle_messages(&h)) {
+		handle_message(&h);
+		changed = true;
+		n++;
+	}
+	return changed;
+}
+
+static void restart_usb(void)
+{
+	need_restart = false;
+	pc_ready = false;
+	usb_close();
+	usb_open(interfaces, GINT_CALL_NULL);
+}
+
+//---
+// Rendering
+//
+// Rows 0-7 status bar, chat lines from y=9 every 8 px, a dotted separator,
+// then 1 to 3 input lines at the bottom (6, 5 or 4 chat lines).
+//---
+
+static int input_lines(void)
+{
+	int total = (input_len + 2 + COLS - 1) / COLS;
+	return total > 3 ? 3 : total;
+}
+
+static int chat_lines(void)
+{
+	return 6 - (input_lines() - 1);
+}
+
+static void render(void)
+{
+	if(wrap_dirty) rewrap();
+	dclear(C_WHITE);
+
+	/* Status bar */
+	drect(0, 0, DWIDTH - 1, 7, C_BLACK);
+	dtext(1, 1, C_WHITE, "CalcIA");
+
+	static char const *mode_names[] = { "abc", "ABC", "123" };
+	char status[24];
+	char const *link;
+	static char const spin[] = "|/-\\";
+	char spin_str[6] = "IA  ";
+
+	if(!usb_is_open()) link = "USB?";
+	else if(!pc_ready) link = "PC?";
+	else if(busy) {
+		spin_str[3] = spin[(ticks / 3) & 3];
+		link = spin_str;
+	}
+	else link = "OK";
+
+	strcpy(status, shift ? "S " : "");
+	strcat(status, mode_names[mode]);
+	strcat(status, " ");
+	strcat(status, link);
+	dtext_opt(DWIDTH - 2, 1, C_WHITE, C_NONE, DTEXT_RIGHT, DTEXT_TOP,
+		status, -1);
+
+	/* Input area: ">" + input, 1 to 3 lines, cursor always visible */
+	int in_total = (input_len + 2 + COLS - 1) / COLS;
+	int in_lines = input_lines();
+	int cursor_line = (cursor + 1) / COLS;
+	int in_first = cursor_line - (in_lines - 1);
+	if(in_first < 0) in_first = 0;
+	if(in_first > in_total - in_lines) in_first = in_total - in_lines;
+
+	int input_y = 57 - (in_lines - 1) * LINE_H;
+	int sep_y = input_y - 1;
+
+	static char disp[INPUT_MAX + 2];
+	disp[0] = '>';
+	memcpy(disp + 1, input, input_len);
+	int disp_len = input_len + 1;
+
+	for(int l = 0; l < in_lines; l++) {
+		int start = (in_first + l) * COLS;
+		if(start >= disp_len) break;
+		int n = disp_len - start;
+		if(n > COLS) n = COLS;
+		dtext_opt(0, input_y + l * LINE_H, C_BLACK, C_NONE, DTEXT_LEFT,
+			DTEXT_TOP, disp + start, n);
+	}
+	/* Blinking block cursor */
+	if(((ticks / 8) & 1) == 0 || !pc_ready) {
+		int cl = (cursor + 1) / COLS - in_first;
+		int cx = ((cursor + 1) % COLS) * CHAR_W;
+		int cy = input_y + cl * LINE_H;
+		if(cl >= 0 && cl < in_lines)
+			drect(cx, cy, cx + CHAR_W - 1, cy + 6, C_INVERT);
+	}
+	for(int x = 0; x < DWIDTH; x += 2)
+		dpixel(x, sep_y, C_BLACK);
+
+	/* Conversation */
+	int nchat = chat_lines();
+	int max_scroll = line_count - nchat;
+	if(max_scroll < 0) max_scroll = 0;
+	if(follow || scroll > max_scroll) scroll = max_scroll;
+	if(scroll < 0) scroll = 0;
+
+	for(int l = 0; l < nchat; l++) {
+		int i = scroll + l;
+		if(i >= line_count) break;
+		dtext_opt(0, CHAT_Y0 + l * LINE_H, C_BLACK, C_NONE, DTEXT_LEFT,
+			DTEXT_TOP, log_buf + line_start[i], line_len[i]);
+	}
+	/* Scroll indicators */
+	if(scroll > 0)
+		dtext_opt(DWIDTH - 1, CHAT_Y0, C_BLACK, C_WHITE, DTEXT_RIGHT,
+			DTEXT_TOP, "^", -1);
+	if(scroll < max_scroll)
+		dtext_opt(DWIDTH - 1, CHAT_Y0 + (nchat - 1) * LINE_H, C_BLACK,
+			C_WHITE, DTEXT_RIGHT, DTEXT_TOP, "v", -1);
+
+	dupdate();
+}
+
+static void scroll_by(int delta)
+{
+	if(wrap_dirty) rewrap();
+	int bottom = line_count - chat_lines();
+	if(bottom < 0) bottom = 0;
+	/* Leaving follow mode: start from the current bottom */
+	if(follow) scroll = bottom;
+	follow = false;
+	scroll += delta;
+	if(scroll < 0) scroll = 0;
+	if(scroll >= bottom) follow = true;
+}
+
+static void show_help(void)
+{
+	static char const *lines[] = {
+		"CalcIA - aide  (1/2)",
+		"ALPHA/F2 abc ABC 123",
+		"SHIFT: 1 car. alterne",
+		"EXE/F6 envoyer",
+		"DEL effacer AC ligne",
+		"<- -> curseur",
+		"haut/bas defiler",
+		"EXIT annuler/effacer",
+		NULL,
+		"CalcIA - aide  (2/2)",
+		"abc: . espace",
+		"x10^ ?  (-) '",
+		"x^2 ,  ^ .",
+		"123: -> =  F<>D sqrt(",
+		"F3 video on/off",
+		"F5 nouvelle discuss.",
+		"MENU menu principal",
+		"IA seulement si USB!",
+		NULL,
+	};
+	int page = 0;
+	while(page < 2) {
+		dclear(C_WHITE);
+		int base = page * 9;
+		drect(0, 0, DWIDTH - 1, 7, C_BLACK);
+		dtext(1, 1, C_WHITE, lines[base]);
+		for(int i = 1; lines[base + i]; i++)
+			dtext(0, 1 + i * 7, C_BLACK, lines[base + i]);
+		dupdate();
+		key_event_t ev = getkey_opt(GETKEY_NONE, NULL);
+		if(ev.key == KEY_EXIT) break;
+		page++;
+	}
+}
+
+//---
+// Keyboard input
+//---
+
+struct keymap {
+	uint8_t key;
+	char letter;
+	char const *num;
+	char const *num_shift;
+};
+
+/* Letters follow the ALPHA legends printed on the keyboard */
+static struct keymap const keymap[] = {
+	{ KEY_XOT,    'a',  "x",     "X" },
+	{ KEY_LOG,    'b',  "log(",  "10^" },
+	{ KEY_LN,     'c',  "ln(",   "e^" },
+	{ KEY_SIN,    'd',  "sin(",  "asin(" },
+	{ KEY_COS,    'e',  "cos(",  "acos(" },
+	{ KEY_TAN,    'f',  "tan(",  "atan(" },
+	{ KEY_FRAC,   'g',  "/",     "%" },
+	{ KEY_FD,     'h',  "sqrt(", "!" },
+	{ KEY_LEFTP,  'i',  "(",     "[" },
+	{ KEY_RIGHTP, 'j',  ")",     "]" },
+	{ KEY_COMMA,  'k',  ",",     ";" },
+	{ KEY_ARROW,  'l',  "=",     "<" },
+	{ KEY_7,      'm',  "7",     NULL },
+	{ KEY_8,      'n',  "8",     NULL },
+	{ KEY_9,      'o',  "9",     NULL },
+	{ KEY_4,      'p',  "4",     NULL },
+	{ KEY_5,      'q',  "5",     NULL },
+	{ KEY_6,      'r',  "6",     NULL },
+	{ KEY_MUL,    's',  "*",     NULL },
+	{ KEY_DIV,    't',  "/",     NULL },
+	{ KEY_1,      'u',  "1",     NULL },
+	{ KEY_2,      'v',  "2",     NULL },
+	{ KEY_3,      'w',  "3",     NULL },
+	{ KEY_ADD,    'x',  "+",     NULL },
+	{ KEY_SUB,    'y',  "-",     NULL },
+	{ KEY_0,      'z',  "0",     NULL },
+	{ KEY_DOT,    ' ',  ".",     ":" },
+	{ KEY_EXP,    '?',  "E",     "pi" },
+	{ KEY_NEG,    '\'', "-",     "\"" },
+	{ KEY_SQUARE, ',',  "^2",    "sqrt(" },
+	{ KEY_POWER,  '.',  "^",     ">" },
+	{ 0, 0, NULL, NULL },
+};
+
+static void insert_text(char const *s)
+{
+	int n = strlen(s);
+	if(input_len + n > INPUT_MAX) return;
+	memmove(input + cursor + n, input + cursor, input_len - cursor);
+	memcpy(input + cursor, s, n);
+	input_len += n;
+	cursor += n;
+	input[input_len] = 0;
+}
+
+static void clear_input(void)
+{
+	input_len = cursor = 0;
+	input[0] = 0;
+}
+
+static void send_question(void)
+{
+	if(input_len == 0 || busy) return;
+	if(!pc_ready) {
+		log_append(usb_is_open()
+			? "[Lance calcia_server.py sur le PC]\n\n"
+			: "[Branche le cable USB]\n\n", -1);
+		follow = true;
+		return;
+	}
+	log_append("> ", 2);
+	log_append(input, input_len);
+	log_append("\n", 1);
+	follow = true;
+	if(send_text("ask", input, input_len)) {
+		busy = true;
+		busy_since = ticks;
+		clear_input();
+	}
+	else {
+		log_append("[Echec USB, reessaie]\n\n", -1);
+	}
+}
+
+static void new_chat(void)
+{
+	if(busy) send_text("cancel", "", 0);
+	busy = false;
+	log_clear();
+	log_append("Nouvelle discussion.\n\n", -1);
+	send_text("reset", "", 0);
+}
+
+static void handle_key(key_event_t ev)
+{
+	int key = ev.key;
+	bool repeat = (ev.type == KEYEV_HOLD);
+
+	/* Only arrows and DEL repeat when held */
+	if(repeat && key != KEY_UP && key != KEY_DOWN && key != KEY_LEFT
+		&& key != KEY_RIGHT && key != KEY_DEL)
+		return;
+
+	switch(key) {
+	case KEY_SHIFT:
+		shift = !shift;
+		return;
+	case KEY_ALPHA:
+	case KEY_F2:
+		mode = (mode + 1) % 3;
+		shift = false;
+		return;
+	case KEY_EXE:
+	case KEY_F6:
+		send_question();
+		break;
+	case KEY_DEL:
+		if(cursor > 0) {
+			memmove(input + cursor - 1, input + cursor,
+				input_len - cursor);
+			input_len--, cursor--;
+			input[input_len] = 0;
+		}
+		break;
+	case KEY_ACON:
+		clear_input();
+		break;
+	case KEY_EXIT:
+		if(busy) {
+			send_text("cancel", "", 0);
+			busy = false;
+			log_append(" [annule]\n\n", -1);
+		}
+		else clear_input();
+		break;
+	case KEY_LEFT:
+		if(cursor > 0) cursor--;
+		break;
+	case KEY_RIGHT:
+		if(cursor < input_len) cursor++;
+		break;
+	case KEY_UP:
+		scroll_by(shift ? -5 : -1);
+		break;
+	case KEY_DOWN:
+		scroll_by(shift ? 5 : 1);
+		break;
+	case KEY_F1:
+		show_help();
+		break;
+	case KEY_F3:
+		video = !video;
+		log_append(video ? "[Video USB: on]\n\n" : "[Video USB: off]\n\n",
+			-1);
+		follow = true;
+		break;
+	case KEY_F5:
+		new_chat();
+		break;
+	case KEY_MENU:
+		/* Give the USB module back to the OS while in the main menu */
+		usb_close();
+		pc_ready = false;
+		gint_osmenu();
+		usb_open(interfaces, GINT_CALL_NULL);
+		break;
+	default:
+		for(int i = 0; keymap[i].key; i++) {
+			if(keymap[i].key != key) continue;
+			char s[2] = { keymap[i].letter, 0 };
+			if(mode == MODE_NUM) {
+				if(shift && keymap[i].num_shift)
+					insert_text(keymap[i].num_shift);
+				else if(shift)
+					insert_text(s);
+				else
+					insert_text(keymap[i].num);
+			}
+			else {
+				bool upper = (mode == MODE_UPPER) != shift;
+				if(upper && s[0] >= 'a' && s[0] <= 'z') s[0] -= 32;
+				insert_text(s);
+			}
+			break;
+		}
+		break;
+	}
+	shift = false;
+}
+
+//---
+// Main loop
+//---
+
+int main(void)
+{
+	log_buf = malloc(LOG_SIZE);
+	line_start = malloc(MAX_LINES * sizeof *line_start);
+	line_len = malloc(MAX_LINES * sizeof *line_len);
+	rx_buf = malloc(RX_SIZE);
+	if(!log_buf || !line_start || !line_len || !rx_buf) {
+		dclear(C_WHITE);
+		dtext(1, 1, C_BLACK, "CalcIA: memoire");
+		dtext(1, 9, C_BLACK, "insuffisante.");
+		dupdate();
+		getkey();
+		return 1;
+	}
+
+	log_append(
+		"CalcIA - IA via USB\n"
+		"Branche le cable et lance calcia_server.py sur le PC.\n"
+		"F1: aide\n\n", -1);
+
+	dupdate_set_hook(GINT_CALL(video_hook));
+	usb_open(interfaces, GINT_CALL_NULL);
+
+	/* 20 Hz tick: poll USB, animate, blink the cursor */
+	static volatile int tick = 0;
+	int timer = timer_configure(TIMER_ANY, 50000, GINT_CALL_SET(&tick));
+	if(timer >= 0) timer_start(timer);
+
+	bool dirty = true;
+	while(1) {
+		if(dirty) {
+			render();
+			dirty = false;
+		}
+
+		tick = 0;
+		key_event_t ev = getkey_opt(GETKEY_REP_ALL, &tick);
+
+		if(ev.type == KEYEV_DOWN || ev.type == KEYEV_HOLD) {
+			handle_key(ev);
+			dirty = true;
+		}
+		if(tick || ev.type == KEYEV_NONE) {
+			ticks++;
+			if(poll_usb()) dirty = true;
+			if(busy && ticks % 3 == 0) dirty = true;
+			if(ticks % 8 == 0) dirty = true;
+			/* No news for 3 minutes: give up waiting */
+			if(busy && ticks - busy_since > 20 * 180) {
+				busy = false;
+				log_append(" [delai depasse]\n\n", -1);
+				dirty = true;
+			}
+		}
+		if(need_restart) {
+			restart_usb();
+			dirty = true;
+		}
+	}
+
+	return 1;
+}

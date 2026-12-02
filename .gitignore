@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Claude Code working folder of the bridge (sessions, prompt copy)
+host/claude_workdir/
+host/captures/
+
+# fxSDK build folders
+calc/build-fx/
+calc/build-cg/

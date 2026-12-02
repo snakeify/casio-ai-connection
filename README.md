@@ -1,0 +1,154 @@
+# CalcIA : une IA sur Casio Graph 35+E II, par le câble USB
+
+Proof of concept : la calculatrice n'a pas de Wi-Fi ni aucune connexion réseau.
+Elle pose ses questions **à travers le câble USB** au PC, qui les envoie à
+Claude Code (ton abonnement, sans clé API) et renvoie la réponse en direct sur
+l'écran de la calculatrice. L'écran de la calculatrice est aussi diffusé en
+direct sur le PC.
+
+**Câble débranché = pas d'IA.** Toute l'intelligence est sur le PC, donc
+impossible de l'emporter en contrôle. En plus, le mode examen de la Graph 35+E II
+désactive les add-ins.
+
+```
+ Graph 35+E II                     PC (Windows)
+┌──────────────┐   USB 2.0    ┌────────────────────────────┐
+│ add-in       │  fxlink      │ host/calcia_server.py      │
+│ CalcIA.g1a   │◄────────────►│  ├─ claude -p (stream)     │
+│ (C + gint)   │ ask / chunk  │  └─ fenêtre écran en direct│
+└──────────────┘ video frames └────────────────────────────┘
+```
+
+## Pourquoi un add-in et pas le Python de la calculatrice ?
+
+Le Python intégré de la Graph 35+E II n'a **aucun accès à l'USB** (ni au port
+série). Même PythonExtra n'utilise l'USB qu'en mode debug. L'add-in est donc
+écrit en C avec [gint](https://git.planet-casio.com/Lephenixnoir/gint), qui
+fournit un vrai pilote USB 2.0 et le protocole fxlink. C'est le même protocole
+que celui qui sert à streamer l'écran des Casio.
+
+## Contenu
+
+| Fichier | Rôle |
+|---|---|
+| `calc/src/main.c` | L'add-in : saisie au clavier, chat, envoi USB, stream de l'écran |
+| `calc/CMakeLists.txt`, `calc/assets-fx/icon.png` | Projet fxSDK et icône du menu |
+| `host/calcia_server.py` | Le pont USB ↔ Claude Code et la fenêtre d'écran en direct |
+| `tools/build_on_kali.sh` | Installe la toolchain (fxSDK + gint) et compile `CalcIA.g1a` |
+| `tools/make_icon.py` | Regénère l'icône |
+
+## 1. Compiler l'add-in (VM Kali, une fois)
+
+La toolchain fxSDK ne tourne que sous Linux. Dans la VM :
+
+```bash
+# en root, une fois (le disque doit être en lecture-écriture) :
+apt-get install -y build-essential cmake pkg-config git curl wget bzip2 xz-utils \
+  flex bison texinfo python3 python3-pil libpng-dev libusb-1.0-0-dev \
+  libncurses-dev libsdl2-dev
+
+# en utilisateur normal, dans une copie du dossier casio_poc :
+bash tools/build_on_kali.sh
+```
+
+Le premier lancement compile GCC pour le processeur SH4 (30 à 60 min). Les
+suivants prennent quelques secondes. Le résultat est `calc/CalcIA.g1a`.
+
+## 2. Mettre l'add-in sur la calculatrice
+
+1. Branche le câble USB. Sur la calculatrice, choisis **F1 (USB Flash)**.
+2. Copie `CalcIA.g1a` à la racine du lecteur de la calculatrice (`D:\`).
+3. Éjecte le lecteur depuis Windows, puis débranche.
+4. L'icône **CalcIA** apparaît dans le menu principal.
+
+## 3. Pilote USB Windows (une fois)
+
+Quand l'add-in tourne, la calculatrice se présente comme le périphérique USB
+`07CF:6101` avec une interface « vendor » (classe ff/77). Windows n'a pas de
+pilote pour ce périphérique : il faut lui associer **WinUSB** avec
+[Zadig](https://zadig.akeo.ie/).
+
+1. Lance CalcIA sur la calculatrice, câble branché.
+2. Dans Zadig : *Options → List All Devices*, puis choisis le périphérique dont
+   l'USB ID est **07CF 6101**.
+3. Pilote cible **WinUSB**, puis *Install Driver*.
+
+Le mode clé USB (F1) utilise un autre identifiant (`07CF:6102`) et n'est pas
+touché par ce pilote.
+
+## 4. Lancer le pont sur le PC
+
+```powershell
+python -m pip install -r host\requirements.txt
+python host\calcia_server.py
+```
+
+Une fenêtre affiche l'écran de la calculatrice en direct (×4), plus la
+conversation complète, accents compris. Le bouton *Capture PNG* enregistre
+l'image dans `host/captures/`.
+
+Options :
+
+- `--model haiku` : réponses plus rapides (par défaut : `sonnet`) ;
+- `--effort low` : moins de réflexion ;
+- `--no-viewer` : sans la fenêtre ;
+- `--console` : sans calculatrice, pour tester la partie IA dans le terminal
+  avec un aperçu du rendu en 21 colonnes.
+
+Le serveur appelle `claude -p` sans aucun outil (`--tools ""`, pas de MCP). Ce
+que tape la calculatrice ne peut donc rien exécuter sur le PC. La conversation
+continue d'une question à l'autre (`--resume`), et **F5** en démarre une
+nouvelle.
+
+## 5. Utilisation sur la calculatrice
+
+Barre du haut : mode de saisie, puis l'état du lien. `USB?` veut dire câble
+absent, `PC?` que le serveur n'est pas lancé, `OK` que tout est prêt, et
+`IA |/-\` qu'une réponse est en cours.
+
+| Touche | Action |
+|---|---|
+| ALPHA ou F2 | Mode de saisie : `abc` → `ABC` → `123` |
+| SHIFT | La touche suivante seulement : autre casse (abc/ABC), ou lettre (123) |
+| Lettres | Celles imprimées en rouge au-dessus des touches (X,θ,T = a … 0 = z) |
+| `.` / `×10^x` / `(-)` / `x²` / `^` en mode abc | espace / `?` / `'` / `,` / `.` |
+| `→` / `F↔D` en mode 123 | `=` / `sqrt(` |
+| EXE ou F6 | Envoyer |
+| DEL / AC | Effacer un caractère / la ligne |
+| ← → | Déplacer le curseur |
+| ↑ ↓ (SHIFT : par 5) | Faire défiler la conversation |
+| EXIT | Annuler la réponse en cours, ou effacer la ligne |
+| F1 | Aide |
+| F3 | Stream vidéo de l'écran : on/off |
+| F5 | Nouvelle discussion |
+| MENU | Menu principal (le lien se rétablit au retour) |
+
+## Protocole
+
+Les messages fxlink ont un en-tête de 44 octets en little-endian
+(`version=0x100, size, transfer_size, application[16], type[16]`), suivi des
+données. L'en-tête et les données partent en deux transferts bulk, comme le
+fait l'outil `fxlink` du fxSDK.
+
+| Sens | application / type | Données |
+|---|---|---|
+| PC → calc | `calcia/hello` | Le serveur est prêt |
+| calc → PC | `calcia/hello` | Version de l'add-in |
+| calc → PC | `calcia/ask` | La question (ASCII) |
+| PC → calc | `calcia/chunk` | Un morceau de réponse (ASCII, 400 octets max) |
+| PC → calc | `calcia/done` / `calcia/error` | Fin de réponse / erreur |
+| calc → PC | `calcia/reset` / `calcia/cancel` | Nouvelle discussion / annuler |
+| calc → PC | `fxlink/video` | Copie de l'écran 128×64 (1 bit/pixel) à chaque `dupdate()` |
+
+La calculatrice n'envoie rien tant que le PC ne lui a pas dit `hello`. Chaque
+écriture USB a un délai maximal : si le PC ne lit plus, l'add-in redémarre le
+lien au lieu de geler.
+
+## Dépannage
+
+- **« Calculatrice en mode clé USB »** : sur la calculatrice, lance l'add-in
+  CalcIA au lieu de choisir F1 dans la fenêtre de connexion.
+- **« Ouverture USB impossible »** : le pilote WinUSB n'est pas installé (étape 3).
+- **La barre affiche `PC?`** : le serveur n'est pas lancé, ou il n'a pas encore
+  pris la main sur le périphérique.
+- **Réponse lente** : essaie `--model haiku`.
