@@ -150,5 +150,7 @@ lien au lieu de geler.
   CalcIA au lieu de choisir F1 dans la fenêtre de connexion.
 - **« Ouverture USB impossible »** : le pilote WinUSB n'est pas installé (étape 3).
 - **La barre affiche `PC?`** : le serveur n'est pas lancé, ou il n'a pas encore
-  pris la main sur le périphérique.
+  pris la main sur le périphérique. Couper puis relancer le serveur pendant que
+  CalcIA tourne est sans risque : la barre passe à `PC?` puis revient à `OK`.
+  MENU fonctionne dans tous les cas, avec ou sans serveur.
 - **Réponse lente** : essaie `--model haiku`.

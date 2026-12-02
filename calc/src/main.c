@@ -32,6 +32,11 @@
 #define APP          "calcia"
 #define HELLO_TEXT   "CalcIA 1.0 Graph35+E II"
 
+/* gint internal (src/usb/usb_private.h, exported by libgint): clears the
+   state of every USB transfer. Used to drop a message stuck waiting for a PC
+   before usb_close(), which would otherwise wait for it forever. */
+extern void usb_pipe_init_transfers(void);
+
 /* The SH4 is big-endian, USB/fxlink is little-endian */
 static uint32_t to_le32(uint32_t x)
 {
@@ -698,13 +703,14 @@ static void handle_key(key_event_t ev)
 		new_chat();
 		break;
 	case KEY_MENU:
-		/* usb_close() waits for pending transfers: never call it while a
-		   message waits for the PC, it would freeze */
+		/* usb_close() first waits for pending transfers: a message that
+		   waits for a PC that is gone would freeze it. Drop that message
+		   (usb_close() clears the transfers right after waiting anyway,
+		   and usb_open() resets pipes and FIFOs). */
 		if(tx_busy()) {
-			log_append("[USB occupe: lance calcia_server.py puis "
-				"reessaie MENU]\n\n", -1);
-			follow = true;
-			break;
+			usb_pipe_init_transfers();
+			tx_stage = TX_IDLE;
+			tx_flag = 0;
 		}
 		/* Give the USB module back to the OS while in the main menu */
 		usb_close();
