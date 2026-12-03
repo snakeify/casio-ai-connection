@@ -45,7 +45,7 @@
 #include <stdint.h>
 
 #define APP          "calcia"
-#define HELLO_TEXT   "CalcIA 1.5 Graph35+E II"
+#define HELLO_TEXT   "CalcIA 1.6 Graph35+E II"
 
 /* gint internal (src/usb/usb_private.h, exported by libgint): clears the
    state of every USB transfer. Used to drop a message stuck waiting for a PC
@@ -387,6 +387,15 @@ static void handle_message(usb_fxlink_header_t const *h)
 		return;
 
 	if(!strncmp(h->type, "hello", 16)) {
+		/* A PC (re)connects. gint does not notice when the cable is pulled
+		   out: a message that was on its way then stays pending forever,
+		   and our hello could never leave after the cable is back. Such a
+		   message was for the old connection: drop it (as on MENU). */
+		if(tx_busy()) {
+			usb_pipe_init_transfers();
+			tx_stage = TX_IDLE;
+			tx_flag = 0;
+		}
 		pc_ready = true;
 		if(busy) {
 			busy = false;
