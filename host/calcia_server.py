@@ -197,6 +197,7 @@ class ClaudeChat:
         self.model = model
         self.effort = effort
         self.session_id: str | None = None
+        self.model_used: str | None = None
         self.proc: subprocess.Popen | None = None
         self.cancelled = False
         # Outside the repository on purpose: inside it, Claude Code would load
@@ -298,6 +299,10 @@ class ClaudeChat:
             kind = msg.get("type")
             if msg.get("session_id"):
                 self.session_id = msg["session_id"]
+            if kind == "system" and msg.get("subtype") == "init" and msg.get("model"):
+                if msg["model"] != self.model_used:
+                    print(f"[IA] modele: {msg['model']}")
+                self.model_used = msg["model"]
             if kind == "stream_event":
                 event = msg.get("event", {})
                 delta = event.get("delta", {})
@@ -495,14 +500,35 @@ def start_new_chat(journal: "Journal") -> list[str]:
 
 
 def session_texts(entries: list[dict]) -> list[str]:
-    """The texts injected since the last new chat: the AI gets them."""
+    """The texts injected since the last new chat that the AI gets: those of
+    tools/inject.py. Banner texts are only shown on screen (the AI reads the
+    banner folder only when asked about it, see banner_context)."""
     texts: list[str] = []
     for entry in entries:
         if entry.get("kind") == "new":
             texts = []
-        elif entry.get("kind") == "msg":
+        elif entry.get("kind") == "msg" and entry.get("src") != "banner":
             texts.append(str(entry.get("text", "")))
     return texts
+
+
+def asks_about_banner(question: str) -> bool:
+    words = to_ascii(question).lower()
+    return "banni" in words or "banner" in words
+
+
+def banner_context(question: str) -> list[str]:
+    """The banner folder as it is now, but only for a question about it."""
+    if not asks_about_banner(question):
+        return []
+    files = [(path.name, read_text_file(path)) for path in sorted(BANNER_DIR.glob("*.txt"))]
+    files = [(name, text) for name, text in files if text]
+    if not files:
+        return ["Le dossier banner (textes affiches au debut de chaque "
+                "discussion) est vide en ce moment."]
+    return ["Contenu actuel du dossier banner (textes affiches au debut de "
+            "chaque discussion), fichier par fichier:\n"
+            + "\n\n".join(f"[{name}]\n{text}" for name, text in files)]
 
 
 def with_context(question: str, texts: list[str]) -> str:
@@ -969,7 +995,8 @@ class Bridge:
                 except ValueError:
                     continue
                 if isinstance(entry, dict) and entry.get("kind") == "msg":
-                    self.on_injected(str(entry.get("text", "")), format_entry(entry))
+                    self.on_injected(str(entry.get("text", "")), format_entry(entry),
+                                     for_ai=entry.get("src") != "banner")
 
     def watch_banner(self) -> None:
         """A .txt file added to casio_poc/banner while the server runs is
@@ -996,8 +1023,9 @@ class Bridge:
                     self.log(f"[banner] nouveau fichier injecte: {name}")
             seen &= set(current)        # deleted then added again: new again
 
-    def on_injected(self, text: str, calc_text: str) -> None:
-        self.context.append(text)
+    def on_injected(self, text: str, calc_text: str, for_ai: bool = True) -> None:
+        if for_ai:
+            self.context.append(text)
         self.emit("info", f"\n[texte injecte] {text[:300]}\n")
         with self.own_lock:
             if self.answering:
@@ -1030,7 +1058,33 @@ class Bridge:
             self.send_history()
         except Exception as exc:
             self.log(f"[USB] envoi de l'historique impossible: {exc}")
+        self.send_draft()
         self.send_peer_all()
+
+    # --- The line being typed, kept while CalcIA is closed ----------------
+
+    def draft_file(self) -> Path:
+        return self.chat.workdir / "draft.txt"
+
+    def save_draft(self, text: str) -> None:
+        try:
+            if text:
+                self.draft_file().write_text(text, encoding="ascii", errors="replace")
+            else:
+                self.draft_file().unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def send_draft(self) -> None:
+        try:
+            text = self.draft_file().read_text(encoding="ascii", errors="replace")
+        except OSError:
+            return
+        if text:
+            try:
+                self.link.send("draft", text.encode("ascii", "replace")[:240])
+            except Exception as exc:
+                self.log(f"[USB] saisie non rendue: {exc}")
 
     # --- The other calculator ---------------------------------------------
 
@@ -1196,6 +1250,23 @@ class Bridge:
         elif typ == "cancel":
             self.chat.cancel()
             self.log("[annule par la calculatrice]")
+        elif typ == "banner":
+            self.inject_banner()
+        elif typ == "draft":
+            self.save_draft(text)
+
+    def inject_banner(self) -> None:
+        """F6: the banner texts again, in the current chat (follow_journal
+        shows them and gives them to the AI like any injected text)."""
+        texts = banner_texts() if self.journal else []
+        for text in texts:
+            self.journal.write("msg", text, src="banner")
+        self.log(f"[banner] F6: {len(texts)} texte(s) injecte(s)")
+        if not texts:
+            why = ("dossier banner vide" if self.journal
+                   else "pas de journal (--no-journal)")
+            with self.own_lock:
+                self.send_own(f"[Bannieres: {why}]\n\n")
 
     # --- Answer thread ----------------------------------------------------
 
@@ -1238,6 +1309,7 @@ class Bridge:
         # ongoing one only those it has not seen yet
         texts = self.context if self.chat.session_id is None else self.context[self.context_sent:]
         given = len(self.context)
+        texts = texts + banner_context(question)
         answered = False
         try:
             self.chat.ask(with_context(question, texts), on_text)
@@ -1325,7 +1397,7 @@ def console(chat: ClaudeChat, journal: Journal | None, peer: PeerWatcher | None)
             calc_text.append(cleaner.feed(delta))
 
         try:
-            answer = chat.ask(with_context(question, context), on_text)
+            answer = chat.ask(with_context(question, context + banner_context(question)), on_text)
             context = []
         except RuntimeError as exc:
             note("err", str(exc))

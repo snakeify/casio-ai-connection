@@ -11,8 +11,11 @@
 
    USB uses gint's fxlink bulk interface (vendor class 0xff/0x77):
      calc -> PC   calcia/hello  calcia/ask  calcia/reset  calcia/cancel
+                  calcia/banner (inject the banner texts again)
+                  calcia/draft  (the line being typed, on MENU)
                   fxlink/video  (copy of the screen after every dupdate())
      PC -> calc   calcia/hello  calcia/chunk  calcia/done  calcia/error
+                  calcia/draft  (that line back, when CalcIA starts again)
                   calcia/hclear calcia/hchunk (our chat so far, from the
                                 journal, and text injected into it)
                   calcia/pclear (other calculator: name, start over)
@@ -24,10 +27,10 @@
      ALPHA        input mode: abc -> ABC -> 123
      F2           zoom: 100% (21 columns) -> 80% (25) -> 60% (32)
      SHIFT        next key only: other case (abc/ABC) or a letter (123)
-     EXE / F6     send          DEL      delete       AC/ON  clear line
+     EXE          send          DEL      delete       AC/ON  clear line
      LEFT/RIGHT   move cursor   UP/DOWN  scroll       EXIT   cancel/clear
      F1 help      F3 video on/off      F4 other calculator (read only)
-     F5 new chat  MENU main menu */
+     F5 new chat  F6 banner texts again       MENU main menu */
 
 #include <gint/display.h>
 #include <gint/keyboard.h>
@@ -42,7 +45,7 @@
 #include <stdint.h>
 
 #define APP          "calcia"
-#define HELLO_TEXT   "CalcIA 1.3 Graph35+E II"
+#define HELLO_TEXT   "CalcIA 1.5 Graph35+E II"
 
 /* gint internal (src/usb/usb_private.h, exported by libgint): clears the
    state of every USB transfer. Used to drop a message stuck waiting for a PC
@@ -403,6 +406,19 @@ static void handle_message(usb_fxlink_header_t const *h)
 		log_append(buf, kept);
 		finish_answer();
 	}
+	else if(!strncmp(h->type, "draft", 16)) {
+		/* The line we were typing before leaving CalcIA: only if nothing
+		   was typed since */
+		if(input_len == 0) {
+			int n = kept < INPUT_MAX ? kept : INPUT_MAX;
+			for(int i = 0; i < n; i++) {
+				char c = buf[i];
+				input[i] = (c >= 32 && c <= 126) ? c : ' ';
+			}
+			input_len = cursor = n;
+			input[input_len] = 0;
+		}
+	}
 	else if(!strncmp(h->type, "hclear", 16)) {
 		/* The PC sends our chat again, from its journal */
 		convo_clear(&own);
@@ -634,17 +650,17 @@ static void scroll_by(int delta)
 static void show_help(void)
 {
 	static char const *lines[] = {
-		"CalcIA - aide  (1/2)",
+		"CalcIA - aide  (1/3)",
 		"ALPHA abc ABC 123",
 		"F2 zoom 100/80/60%",
 		"SHIFT: 1 car. alterne",
-		"EXE/F6 envoyer",
+		"EXE envoyer",
 		"DEL effacer AC ligne",
 		"<- -> curseur",
 		"haut/bas defiler",
 		"EXIT annuler/effacer",
 		NULL,
-		"CalcIA - aide  (2/2)",
+		"CalcIA - aide  (2/3)",
 		"abc: . espace",
 		"x10^ ?  (-) '",
 		"x^2 ,  ^ .",
@@ -653,6 +669,10 @@ static void show_help(void)
 		"F4 voir l'autre calc",
 		"F5 nouvelle discuss.",
 		"MENU menu principal",
+		NULL,
+		"CalcIA - aide  (3/3)",
+		"F6 bannieres (textes",
+		"   du dossier banner)",
 		NULL,
 	};
 	/* Pages are separated by NULL; the last one ends with NULL too */
@@ -787,6 +807,15 @@ static void toggle_video(void)
 
 static void go_menu(void)
 {
+	/* Opening another application from the main menu ends this add-in:
+	   leave the line being typed with the PC, which gives it back when
+	   CalcIA starts again (like the input of the RUN menu). */
+	if(pc_ready && send_text("draft", input, 0)) {
+		timeout_t tm = timeout_make_ms(400);
+		while(tx_busy() && !timeout_elapsed(&tm))
+			sleep_us(1000);
+	}
+
 	/* usb_close() first waits for pending transfers: a message that waits
 	   for a PC that is gone would freeze it. Drop that message (usb_close()
 	   clears the transfers right after waiting anyway, and usb_open() resets
@@ -865,8 +894,14 @@ static void handle_key(key_event_t ev)
 		next_zoom();
 		break;
 	case KEY_EXE:
-	case KEY_F6:
 		send_question();
+		break;
+	case KEY_F6:
+		/* The PC injects the texts of its banner folder again, in this
+		   chat, without starting a new one */
+		if(pc_ready) send_text("banner", "", 0);
+		else log_append("[Lance calcia_server.py sur le PC]\n\n", -1);
+		own.follow = true;
 		break;
 	case KEY_DEL:
 		if(cursor > 0) {

@@ -117,7 +117,7 @@ absent, `PC?` que le serveur n'est pas lancé, `OK` que tout est prêt, et
 | Lettres | Celles imprimées en rouge au-dessus des touches (X,θ,T = a … 0 = z) |
 | `.` / `×10^x` / `(-)` / `x²` / `^` en mode abc | espace / `?` / `'` / `,` / `.` |
 | `→` / `F↔D` en mode 123 | `=` / `sqrt(` |
-| EXE ou F6 | Envoyer |
+| EXE | Envoyer |
 | DEL / AC | Effacer un caractère / la ligne |
 | ← → | Déplacer le curseur |
 | ↑ ↓ (SHIFT : par 5) | Faire défiler la conversation |
@@ -126,7 +126,8 @@ absent, `PC?` que le serveur n'est pas lancé, `OK` que tout est prêt, et
 | F3 | Stream vidéo de l'écran : on/off |
 | F4 | Voir la discussion de l'autre calculatrice (lecture seule), F4 ou EXIT pour revenir |
 | F5 | Nouvelle discussion |
-| MENU | Menu principal (le lien se rétablit au retour) |
+| F6 | Réafficher les textes du dossier `banner`, dans la discussion en cours |
+| MENU | Menu principal (le lien se rétablit au retour). La ligne en cours de saisie est gardée par le PC et revient quand tu relances CalcIA, même après être passé par une autre application |
 
 ## 6. Deux calculatrices : voir la discussion de l'autre (F4)
 
@@ -196,7 +197,15 @@ python tools\inject.py --file cours.txt
 `casio_poc\banner` est injecté automatiquement au début de **chaque nouvelle
 discussion** (F5, ou démarrage du serveur sans discussion en cours), dans
 l'ordre des noms. Un `.txt` ajouté pendant que le serveur tourne s'affiche
-tout de suite. Ces `.txt` restent sur ton PC et ne sont jamais commités.
+tout de suite. **F6** les réaffiche tous dans la discussion en cours, sans en
+commencer une nouvelle. Ces `.txt` restent sur ton PC et ne sont jamais
+commités. Il n'y a pas de taille maximale : un texte très long est coupé à
+l'écran après 1200 caractères (`[...]`), et les accents ou symboles sont
+convertis pour l'écran (`é` devient `e`).
+
+Les bannières sont **seulement affichées** : l'IA ne les reçoit pas. Elle ne
+lit le dossier `banner` (tel qu'il est à ce moment-là, fichier par fichier)
+que si ta question en parle, avec le mot « bannière » ou « banner ».
 
 La calculatrice garde aussi **sa propre discussion** avec Claude d'un
 démarrage du serveur à l'autre, jusqu'à F5. Ce Claude tourne dans un dossier
