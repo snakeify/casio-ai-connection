@@ -425,6 +425,7 @@ class PeerWatcher:
         self.offset = 0
         self.partial = b""
         self.initial = True
+        self.journal_missing = False
 
     def run(self) -> None:
         while True:
@@ -482,8 +483,16 @@ class PeerWatcher:
                     f.seek(self.offset)
                     data = f.read(size - self.offset)
                 self.offset += len(data)
-        except OSError:
-            return                          # no journal yet, or unreachable
+        except OSError as exc:
+            # No journal yet, or unreachable: say it once, it may be a typo
+            if not self.journal_missing:
+                self.journal_missing = True
+                print(f"[{self.name.upper()}] journal introuvable pour l'instant: "
+                      f"{self.path} ({exc.strerror or exc})", file=sys.stderr)
+            return
+        if self.journal_missing:
+            self.journal_missing = False
+            print(f"[{self.name.upper()}] journal trouve: {self.path}", file=sys.stderr)
         initial, self.initial = self.initial, False
         if not data:
             return
