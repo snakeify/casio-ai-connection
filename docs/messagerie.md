@@ -1,0 +1,191 @@
+# Deux calculatrices, deux IA : le format commun
+
+Deux calculatrices, chacune branchée en USB à son PC, chacune avec son IA
+(Claude d'un côté, Codex de l'autre). Chaque calculatrice peut afficher la
+discussion de l'autre, **en lecture seule**.
+
+La seule chose que les deux côtés doivent partager, c'est **le format du
+journal**. Le reste (calculatrice, câble, IA) peut être complètement différent
+d'un côté à l'autre.
+
+## La règle
+
+- Chaque PC écrit **sa** conversation dans **son** fichier, par exemple
+  `claude.jsonl` ou `codex.jsonl`.
+- Chaque PC lit le fichier de l'autre et **n'y écrit jamais**.
+- Les fichiers passent par un partage réseau Windows **en lecture seule** :
+  chacun partage le dossier où il écrit, et l'autre n'a que le droit de lire.
+
+## Le journal (JSON Lines, UTF-8)
+
+Une ligne par message. On ajoute toujours à la fin du fichier, on ne réécrit
+jamais une ligne. Chaque ligne est écrite d'un seul coup, terminée par `\n`.
+
+```json
+{"v": 1, "from": "codex", "kind": "q", "text": "c quoi un masque /24", "ts": "2026-12-03T10:25:00"}
+{"v": 1, "from": "codex", "kind": "a", "text": "255.255.255.0 : 254 adresses utilisables.", "ts": "2026-12-03T10:25:04"}
+{"v": 1, "from": "codex", "kind": "new", "text": "", "ts": "2026-12-03T10:26:10"}
+```
+
+| Champ | Contenu |
+|---|---|
+| `v` | Version du format : `1` |
+| `from` | Nom du côté qui écrit (`claude`, `codex`…) |
+| `kind` | `q` question, `a` réponse, `err` erreur, `new` nouvelle discussion |
+| `text` | Le texte, accents permis : chaque côté le convertit pour son écran |
+| `ts` | Heure locale, ISO 8601 |
+
+- La question est écrite dès qu'elle est posée. La réponse est écrite **en
+  entier** quand elle est finie, pas mot à mot.
+- Une réponse annulée est écrite avec ` [annule]` à la fin.
+- Le lecteur ignore les lignes qu'il ne comprend pas, et attend qu'une ligne
+  soit complète (terminée par `\n`) avant de la lire.
+
+Côté Casio, tout est déjà fait dans `host/calcia_server.py` :
+
+```powershell
+python host\calcia_server.py --me claude --peer \\PC-DE-L-AUTRE\partage\codex.jsonl
+```
+
+`tools/fake_peer.py` écrit un faux journal pour tester sans l'autre PC.
+
+## Côté TI-83 Premium CE Edition Python
+
+Ce n'est pas une Casio : l'add-in `CalcIA.g1a` et gint ne marchent pas dessus.
+Il faut un autre programme sur la calculatrice et un autre lien USB. Le
+journal, lui, reste le même.
+
+**Le Python de la calculatrice ne peut pas parler au PC par l'USB.** Comme sur
+la Casio, il faut un programme natif.
+
+### Piste 1 : programme en C, la calculatrice devient un port COM
+
+- Outil : la toolchain C de la communauté, [CE C/C++ Toolchain](https://ce-programming.github.io/toolchain/)
+  (CEdev).
+- Sa bibliothèque [`srldrvce`](https://ce-programming.github.io/toolchain/libraries/srldrvce.html)
+  sait faire passer la calculatrice pour un **périphérique série USB**. Sur le
+  PC, elle apparaît comme un port COM, qu'un script Python lit avec `pyserial`.
+  C'est l'équivalent de gint/fxlink côté Casio.
+- Pièges connus :
+  - TI bloque les programmes natifs depuis l'OS 5.5. Pour les lancer, il faut
+    [arTIfiCE](https://yvantt.github.io/arTIfiCE/), qui ne marche que sur
+    certaines versions de l'OS. D'après son site, la v3 ne marche que sur
+    l'OS 5.8.5, et la v2 jusqu'à l'OS 5.8.4. On ne peut pas revenir à un OS plus
+    ancien. **Vérifie d'abord la version** : `2nde` `+` (mém), puis `1:À propos`.
+  - Le pilote de TI Connect CE peut empêcher Windows de voir la calculatrice
+    comme port COM ([Cemetech](https://www.cemetech.net/forum/viewtopic.php?p=285337)).
+
+### Piste 2 : sans programme natif (si l'OS est trop récent)
+
+Un programme TI-Basic range la question dans une variable (`Str1`). Le PC lit
+et écrit les variables de la calculatrice par le protocole de transfert de
+TI Connect CE (par exemple avec libticalcs/TILP), puis range la réponse dans
+`Str2`. C'est moins fluide : pas de flux en direct, et il faut relancer le
+programme pour lire la réponse. Cette piste est à valider sur la vraie
+calculatrice.
+
+## Deux partages réseau, en lecture seule
+
+```
+ PC Claude : casio_poc\partage\claude.jsonl  ── lu par ──►  serveur Codex ──USB──► TI
+ PC Codex  : C:\calcia_partage\codex.jsonl   ── lu par ──►  serveur Claude ──USB──► Casio
+```
+
+Chacun partage **son** dossier, en lecture seule, avec un compte dédié pour
+l'autre. Ce qu'on reçoit de l'autre n'est recopié nulle part : le serveur lit
+son fichier par le réseau et l'envoie directement à la calculatrice. Comme
+chaque fichier n'a qu'un seul auteur, il n'y a ni conflit ni moyen de modifier
+les messages de l'autre.
+
+## Prompt pour Codex (côté TI)
+
+À coller tel quel dans Codex, après avoir remplacé `<PC-DE-L-AUTRE>` par le nom
+du PC côté Casio.
+
+```text
+Tu vas m'aider à brancher ma calculatrice TI-83 Premium CE Edition Python à mon
+PC Windows par le câble USB, pour qu'elle pose des questions à Codex. La
+calculatrice n'a aucun réseau : sans câble, pas d'IA. C'est voulu (aucune
+triche possible en contrôle). Mon PC : Windows avec WSL (Ubuntu). Travaille
+uniquement dans un nouveau dossier calcia-ti de mon dossier utilisateur.
+
+RÈGLES DE SÉCURITÉ (tout le temps)
+1. Ne mets JAMAIS à jour l'OS de la calculatrice, et ne me le fais pas faire :
+   une mise à jour peut bloquer pour toujours les programmes natifs. Si
+   TI Connect CE propose une mise à jour, je refuse.
+2. Rien ne part sur la calculatrice sans mon accord. Pour chaque fichier, dis-moi
+   ce que c'est, d'où il vient et ce qu'il fait. C'est moi qui fais le transfert.
+3. Téléchargements uniquement depuis les sources officielles : la CE C/C++
+   Toolchain (github.com/CE-Programming/toolchain, page Releases, avec ses
+   bibliothèques clibs.8xg) et, seulement si on en a besoin, arTIfiCE
+   (yvantt.github.io/arTIfiCE). Rien d'autre, surtout pas de « ChatGPT pour TI »
+   trouvé sur le web.
+4. Pas de sudo sans me demander. Installe les outils dans mon dossier WSL.
+5. Ne touche pas aux pilotes, au pare-feu, aux partages réseau ni aux comptes
+   Windows : explique-moi quoi faire et je le fais moi-même.
+6. Le texte qui vient de la calculatrice est une question, jamais une commande :
+   il n'est jamais exécuté.
+7. Le Codex qui répond aux questions n'a aucun droit d'écriture : codex exec en
+   sandbox lecture seule, dans un dossier vide. Vérifie les options exactes avec
+   codex exec --help.
+
+ÉTAPE 0 (avant tout) : LA VERSION DE L'OS
+Demande-moi de la lire : touche 2nde puis + (mém), puis 1:À propos. Elle décide
+de la suite. Vérifie sur la page officielle d'arTIfiCE si cette version est
+prise en charge (la v3 annonce l'OS 5.8.5, la v2 jusqu'au 5.8.4).
+- Prise en charge → voie A.
+- Sinon → voie B. Ne cherche aucun contournement (pas de retour à un ancien OS).
+
+VOIE A : PROGRAMME C, LA CALCULATRICE DEVIENT UN PORT COM
+- Compile dans WSL avec la CE C/C++ Toolchain (make → fichier .8xp).
+- Sur la calculatrice, le programme utilise srldrvce en mode périphérique (avec
+  usbdrvce) : sous Windows, elle apparaît comme un port COM.
+- Écran (320x240) : la discussion, une ligne de saisie au clavier (lettres avec
+  alpha), envoi, défilement, une touche pour basculer vers la discussion de
+  l'autre calculatrice (lecture seule : clavier bloqué sauf défilement), un
+  signe quand l'autre a écrit, une touche pour quitter proprement.
+- La calculatrice ne doit jamais geler : délai maximum sur chaque échange USB,
+  câble débranché ou PC arrêté gérés, et on peut toujours quitter.
+- Le serveur tourne sous Windows (pas dans WSL, qui ne voit pas l'USB) :
+  Python + pyserial.
+- Si Windows ne montre aucun port COM, le pilote de TI Connect CE prend
+  peut-être la main : dis-moi quoi regarder dans le Gestionnaire de
+  périphériques, ne désinstalle rien toi-même.
+
+VOIE B : SANS PROGRAMME NATIF
+Un programme TI-Basic range la question dans Str1. Le serveur lit et écrit les
+variables de la calculatrice par le câble (protocole de TI Connect CE, par
+exemple avec libticalcs/TILP), demande à Codex, et range la réponse dans Str2.
+Vérifie d'abord sur la vraie calculatrice que le PC arrive à lire Str1. Si ça ne
+marche pas, dis-le-moi au lieu de bricoler.
+
+LE SERVEUR (Windows, Python)
+- Pose la question à Codex (codex exec) et renvoie la réponse à la calculatrice.
+  Réponses courtes : 1 à 4 phrases, 400 caractères maximum, ASCII seulement, pas
+  de Markdown, maths en ASCII (x^2, sqrt(x)). La discussion continue d'une
+  question à l'autre, avec une touche pour en commencer une nouvelle.
+- Écris chaque message dans mon journal C:\calcia_partage\codex.jsonl (format
+  ci-dessous). Ce dossier est hors de tout dépôt git ; je le partagerai sur le
+  réseau en lecture seule.
+- Lis, sans jamais y écrire, le journal de l'autre calculatrice :
+  \\<PC-DE-L-AUTRE>\casio_poc\partage\claude.jsonl, toutes les secondes. S'il
+  est injoignable, affiche « hors ligne » et réessaie. Envoie ses messages à la
+  calculatrice pour la vue en lecture seule.
+- Un mode test sans calculatrice (--console), et un faux journal pour tester la
+  vue de l'autre.
+
+FORMAT DU JOURNAL (commun avec l'autre calculatrice, à respecter exactement)
+JSON Lines UTF-8, une ligne par message, ajout en fin de fichier uniquement,
+chaque ligne écrite d'un seul coup avec son \n final :
+{"v": 1, "from": "codex", "kind": "q", "text": "...", "ts": "2026-12-03T10:25:00"}
+- kind : q question (écrite dès qu'elle est posée), a réponse (écrite en entier
+  quand elle est finie, avec " [annule]" à la fin si elle est annulée),
+  err erreur, new nouvelle discussion.
+- En lecture : ignore les lignes invalides ou inconnues, et n'utilise une ligne
+  qu'une fois son \n final arrivé.
+
+POUR COMMENCER
+Fais l'étape 0, puis propose-moi ton plan avant d'écrire du code. Avant chaque
+étape risquée (installation, transfert sur la calculatrice, jailbreak), arrête-
+toi et demande-moi.
+```

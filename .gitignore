@@ -7,6 +7,9 @@ __pycache__/
 host/claude_workdir/
 host/captures/
 
+# Conversation journals (claude.jsonl, codex.jsonl...): private, never in git
+partage/
+
 # fxSDK build folders
 calc/build-fx/
 calc/build-cg/

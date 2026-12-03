@@ -5,17 +5,26 @@
    streams the answer back. Unplug the cable and there is no AI: that is the
    point of this proof of concept (no use in an exam room).
 
+   Two calculators can watch each other: each PC writes its own conversation
+   to a journal file and reads the other PC's journal (read only). The PC
+   sends that other conversation here, and F4 shows it.
+
    USB uses gint's fxlink bulk interface (vendor class 0xff/0x77):
      calc -> PC   calcia/hello  calcia/ask  calcia/reset  calcia/cancel
                   fxlink/video  (copy of the screen after every dupdate())
      PC -> calc   calcia/hello  calcia/chunk  calcia/done  calcia/error
+                  calcia/pclear (other calculator: name, start over)
+                  calcia/pchunk (its conversation so far)
+                  calcia/pnew   (a new message of it)
+                  calcia/pinfo  ("ok" or "off": its journal is reachable)
 
    Keys
      ALPHA / F2   input mode: abc -> ABC -> 123
      SHIFT        next key only: other case (abc/ABC) or a letter (123)
      EXE / F6     send          DEL      delete       AC/ON  clear line
      LEFT/RIGHT   move cursor   UP/DOWN  scroll       EXIT   cancel/clear
-     F1 help      F3 video on/off      F5 new chat    MENU   main menu */
+     F1 help      F3 video on/off      F4 other calculator (read only)
+     F5 new chat  MENU main menu */
 
 #include <gint/display.h>
 #include <gint/keyboard.h>
@@ -30,7 +39,7 @@
 #include <stdint.h>
 
 #define APP          "calcia"
-#define HELLO_TEXT   "CalcIA 1.0 Graph35+E II"
+#define HELLO_TEXT   "CalcIA 1.1 Graph35+E II"
 
 /* gint internal (src/usb/usb_private.h, exported by libgint): clears the
    state of every USB transfer. Used to drop a message stuck waiting for a PC
@@ -60,23 +69,37 @@ static uint32_t to_le32(uint32_t x)
 /* The static RAM region of fx-9860G add-ins only holds a few kB: the large
    buffers below live on the heap, allocated once in main(). */
 
-/* Conversation log, a rolling text buffer */
-#define LOG_SIZE 6144
-static char *log_buf;
-static int log_len = 0;
+/* A conversation, kept as a rolling text buffer. There are two: our own chat
+   with the AI, and a read-only copy of the other calculator's chat that the
+   PC fills in. F4 switches between them. */
+struct convo {
+	char *buf;
+	int len, size;
+	int scroll;     /* First visible line */
+	bool follow;    /* Keep the view at the bottom */
+};
+#define LOG_SIZE  6144
+#define PEER_SIZE 3072
+static struct convo own = { .follow = true };
+static struct convo peer = { .follow = true };
+static struct convo *cur = &own;      /* The one on screen */
 
-/* Word-wrapped view of the log */
+/* The other calculator, as the PC describes it */
+#define PEER_NAME_MAX 10
+static char peer_name[PEER_NAME_MAX + 1] = "AUTRE";
+static bool peer_online = false;      /* The PC can read its journal */
+static bool peer_unread = false;      /* It wrote since we last looked */
+
+/* Word-wrapped view of the conversation on screen */
 #define MAX_LINES 2048
 static uint16_t *line_start;
 static uint8_t *line_len;
+static int line_count = 0;
+static bool wrap_dirty = true;
 
 /* Incoming USB message contents */
 #define RX_SIZE 1024
 static char *rx_buf;
-static int line_count = 0;
-static bool wrap_dirty = true;
-static int scroll = 0;        /* First visible line */
-static bool follow = true;    /* Keep the view at the bottom */
 
 /* Input line */
 #define INPUT_MAX 240
@@ -97,69 +120,87 @@ static bool usb_was_open = false;
 static int ticks = 0, busy_since = 0;
 
 //---
-// Conversation log
+// Conversations
 //---
 
-static void log_append(char const *s, int n)
+static void convo_append(struct convo *c, char const *s, int n)
 {
+	if(!c->buf) return;
 	if(n < 0) n = strlen(s);
-	if(n > LOG_SIZE / 2) {
-		s += n - LOG_SIZE / 2;
-		n = LOG_SIZE / 2;
+	if(n > c->size / 2) {
+		s += n - c->size / 2;
+		n = c->size / 2;
 	}
-	if(log_len + n > LOG_SIZE) {
+	if(c->len + n > c->size) {
 		/* Drop the oldest text, cutting at a line boundary if possible */
-		int drop = log_len + n - LOG_SIZE + LOG_SIZE / 4;
-		if(drop > log_len) drop = log_len;
-		char *nl = memchr(log_buf + drop, '\n', log_len - drop);
-		if(nl) drop = nl - log_buf + 1;
-		memmove(log_buf, log_buf + drop, log_len - drop);
-		log_len -= drop;
+		int drop = c->len + n - c->size + c->size / 4;
+		if(drop > c->len) drop = c->len;
+		char *nl = memchr(c->buf + drop, '\n', c->len - drop);
+		if(nl) drop = nl - c->buf + 1;
+		memmove(c->buf, c->buf + drop, c->len - drop);
+		c->len -= drop;
 	}
 	for(int i = 0; i < n; i++) {
-		char c = s[i];
-		if(c == '\r') continue;
-		if(c == '\t') c = ' ';
-		if(c != '\n' && (c < 32 || c > 126)) c = '?';
-		log_buf[log_len++] = c;
+		char ch = s[i];
+		if(ch == '\r') continue;
+		if(ch == '\t') ch = ' ';
+		if(ch != '\n' && (ch < 32 || ch > 126)) ch = '?';
+		c->buf[c->len++] = ch;
 	}
-	wrap_dirty = true;
+	if(c == cur) wrap_dirty = true;
 }
 
-static void log_clear(void)
+/* Our own conversation */
+static void log_append(char const *s, int n)
 {
-	log_len = 0;
-	scroll = 0;
-	follow = true;
-	wrap_dirty = true;
+	convo_append(&own, s, n);
+}
+
+static void convo_clear(struct convo *c)
+{
+	c->len = 0;
+	c->scroll = 0;
+	c->follow = true;
+	if(c == cur) wrap_dirty = true;
 }
 
 static void rewrap(void)
 {
+	char const *buf = cur->buf;
+	int len = buf ? cur->len : 0;
+
 	line_count = 0;
 	int i = 0;
-	while(i < log_len && line_count < MAX_LINES) {
-		int start = i, len = 0, last_space = -1;
-		while(i < log_len && log_buf[i] != '\n' && len < COLS) {
-			if(log_buf[i] == ' ') last_space = len;
-			i++, len++;
+	while(i < len && line_count < MAX_LINES) {
+		int start = i, n = 0, last_space = -1;
+		while(i < len && buf[i] != '\n' && n < COLS) {
+			if(buf[i] == ' ') last_space = n;
+			i++, n++;
 		}
-		if(i < log_len && log_buf[i] == '\n') {
+		if(i < len && buf[i] == '\n') {
 			i++;
 		}
-		else if(len == COLS && i < log_len && log_buf[i] == ' ') {
+		else if(n == COLS && i < len && buf[i] == ' ') {
 			i++;
 		}
-		else if(len == COLS && i < log_len && last_space > 0) {
+		else if(n == COLS && i < len && last_space > 0) {
 			/* Break the line at the last space, not inside a word */
 			i = start + last_space + 1;
-			len = last_space;
+			n = last_space;
 		}
 		line_start[line_count] = start;
-		line_len[line_count] = len;
+		line_len[line_count] = n;
 		line_count++;
 	}
 	wrap_dirty = false;
+}
+
+/* F4: our chat <-> the other calculator's chat */
+static void toggle_view(void)
+{
+	cur = (cur == &own) ? &peer : &own;
+	if(cur == &peer) peer_unread = false;
+	wrap_dirty = true;
 }
 
 //---
@@ -326,6 +367,27 @@ static void handle_message(usb_fxlink_header_t const *h)
 		log_append(buf, kept);
 		finish_answer();
 	}
+	else if(!strncmp(h->type, "pclear", 16)) {
+		/* The PC sends the other calculator's chat again from the start */
+		int n = 0;
+		for(int i = 0; i < kept && n < PEER_NAME_MAX; i++) {
+			if(buf[i] > 32 && buf[i] < 127)
+				peer_name[n++] = buf[i];
+		}
+		peer_name[n] = 0;
+		if(n == 0) strcpy(peer_name, "AUTRE");
+		convo_clear(&peer);
+	}
+	else if(!strncmp(h->type, "pchunk", 16)) {
+		convo_append(&peer, buf, kept);
+	}
+	else if(!strncmp(h->type, "pnew", 16)) {
+		convo_append(&peer, buf, kept);
+		if(cur != &peer) peer_unread = true;
+	}
+	else if(!strncmp(h->type, "pinfo", 16)) {
+		peer_online = (kept >= 2 && !strncmp(buf, "ok", 2));
+	}
 }
 
 /* Process incoming messages; returns true if anything changed */
@@ -375,11 +437,13 @@ static bool check_stall(void)
 // Rendering
 //
 // Rows 0-7 status bar, chat lines from y=9 every 8 px, a dotted separator,
-// then 1 to 3 input lines at the bottom (6, 5 or 4 chat lines).
+// then 1 to 3 input lines at the bottom (6, 5 or 4 chat lines). The other
+// calculator's chat has a single hint line instead of the input.
 //---
 
 static int input_lines(void)
 {
+	if(cur == &peer) return 1;
 	int total = (input_len + 2 + COLS - 1) / COLS;
 	return total > 3 ? 3 : total;
 }
@@ -394,9 +458,8 @@ static void render(void)
 	if(wrap_dirty) rewrap();
 	dclear(C_WHITE);
 
-	/* Status bar */
+	/* Status bar: whose chat, then the input mode and the link */
 	drect(0, 0, DWIDTH - 1, 7, C_BLACK);
-	dtext(1, 1, C_WHITE, "CalcIA");
 
 	static char const *mode_names[] = { "abc", "ABC", "123" };
 	char status[24];
@@ -406,50 +469,63 @@ static void render(void)
 
 	if(!usb_is_open()) link = "USB?";
 	else if(!pc_ready) link = "PC?";
+	else if(cur == &peer) link = peer_online ? "lecture" : "hors ligne";
 	else if(busy) {
 		spin_str[3] = spin[(ticks / 3) & 3];
 		link = spin_str;
 	}
 	else link = "OK";
 
-	strcpy(status, shift ? "S " : "");
-	strcat(status, mode_names[mode]);
-	strcat(status, " ");
-	strcat(status, link);
+	if(cur == &peer) {
+		dtext(1, 1, C_WHITE, peer_name);
+		strcpy(status, link);
+	}
+	else {
+		dtext(1, 1, C_WHITE, peer_unread ? "CalcIA *" : "CalcIA");
+		strcpy(status, shift ? "S " : "");
+		strcat(status, mode_names[mode]);
+		strcat(status, " ");
+		strcat(status, link);
+	}
 	dtext_opt(DWIDTH - 2, 1, C_WHITE, C_NONE, DTEXT_RIGHT, DTEXT_TOP,
 		status, -1);
 
 	/* Input area: ">" + input, 1 to 3 lines, cursor always visible */
-	int in_total = (input_len + 2 + COLS - 1) / COLS;
 	int in_lines = input_lines();
-	int cursor_line = (cursor + 1) / COLS;
-	int in_first = cursor_line - (in_lines - 1);
-	if(in_first < 0) in_first = 0;
-	if(in_first > in_total - in_lines) in_first = in_total - in_lines;
-
 	int input_y = 57 - (in_lines - 1) * LINE_H;
 	int sep_y = input_y - 1;
 
-	static char disp[INPUT_MAX + 2];
-	disp[0] = '>';
-	memcpy(disp + 1, input, input_len);
-	int disp_len = input_len + 1;
-
-	for(int l = 0; l < in_lines; l++) {
-		int start = (in_first + l) * COLS;
-		if(start >= disp_len) break;
-		int n = disp_len - start;
-		if(n > COLS) n = COLS;
-		dtext_opt(0, input_y + l * LINE_H, C_BLACK, C_NONE, DTEXT_LEFT,
-			DTEXT_TOP, disp + start, n);
+	if(cur == &peer) {
+		dtext(0, input_y, C_BLACK, "F4/EXIT: retour");
 	}
-	/* Blinking block cursor */
-	if(((ticks / 8) & 1) == 0 || !pc_ready) {
-		int cl = (cursor + 1) / COLS - in_first;
-		int cx = ((cursor + 1) % COLS) * CHAR_W;
-		int cy = input_y + cl * LINE_H;
-		if(cl >= 0 && cl < in_lines)
-			drect(cx, cy, cx + CHAR_W - 1, cy + 6, C_INVERT);
+	else {
+		int in_total = (input_len + 2 + COLS - 1) / COLS;
+		int cursor_line = (cursor + 1) / COLS;
+		int in_first = cursor_line - (in_lines - 1);
+		if(in_first < 0) in_first = 0;
+		if(in_first > in_total - in_lines) in_first = in_total - in_lines;
+
+		static char disp[INPUT_MAX + 2];
+		disp[0] = '>';
+		memcpy(disp + 1, input, input_len);
+		int disp_len = input_len + 1;
+
+		for(int l = 0; l < in_lines; l++) {
+			int start = (in_first + l) * COLS;
+			if(start >= disp_len) break;
+			int n = disp_len - start;
+			if(n > COLS) n = COLS;
+			dtext_opt(0, input_y + l * LINE_H, C_BLACK, C_NONE,
+				DTEXT_LEFT, DTEXT_TOP, disp + start, n);
+		}
+		/* Blinking block cursor */
+		if(((ticks / 8) & 1) == 0 || !pc_ready) {
+			int cl = (cursor + 1) / COLS - in_first;
+			int cx = ((cursor + 1) % COLS) * CHAR_W;
+			int cy = input_y + cl * LINE_H;
+			if(cl >= 0 && cl < in_lines)
+				drect(cx, cy, cx + CHAR_W - 1, cy + 6, C_INVERT);
+		}
 	}
 	for(int x = 0; x < DWIDTH; x += 2)
 		dpixel(x, sep_y, C_BLACK);
@@ -458,20 +534,20 @@ static void render(void)
 	int nchat = chat_lines();
 	int max_scroll = line_count - nchat;
 	if(max_scroll < 0) max_scroll = 0;
-	if(follow || scroll > max_scroll) scroll = max_scroll;
-	if(scroll < 0) scroll = 0;
+	if(cur->follow || cur->scroll > max_scroll) cur->scroll = max_scroll;
+	if(cur->scroll < 0) cur->scroll = 0;
 
 	for(int l = 0; l < nchat; l++) {
-		int i = scroll + l;
+		int i = cur->scroll + l;
 		if(i >= line_count) break;
 		dtext_opt(0, CHAT_Y0 + l * LINE_H, C_BLACK, C_NONE, DTEXT_LEFT,
-			DTEXT_TOP, log_buf + line_start[i], line_len[i]);
+			DTEXT_TOP, cur->buf + line_start[i], line_len[i]);
 	}
 	/* Scroll indicators */
-	if(scroll > 0)
+	if(cur->scroll > 0)
 		dtext_opt(DWIDTH - 1, CHAT_Y0, C_BLACK, C_WHITE, DTEXT_RIGHT,
 			DTEXT_TOP, "^", -1);
-	if(scroll < max_scroll)
+	if(cur->scroll < max_scroll)
 		dtext_opt(DWIDTH - 1, CHAT_Y0 + (nchat - 1) * LINE_H, C_BLACK,
 			C_WHITE, DTEXT_RIGHT, DTEXT_TOP, "v", -1);
 
@@ -484,11 +560,11 @@ static void scroll_by(int delta)
 	int bottom = line_count - chat_lines();
 	if(bottom < 0) bottom = 0;
 	/* Leaving follow mode: start from the current bottom */
-	if(follow) scroll = bottom;
-	follow = false;
-	scroll += delta;
-	if(scroll < 0) scroll = 0;
-	if(scroll >= bottom) follow = true;
+	if(cur->follow) cur->scroll = bottom;
+	cur->follow = false;
+	cur->scroll += delta;
+	if(cur->scroll < 0) cur->scroll = 0;
+	if(cur->scroll >= bottom) cur->follow = true;
 }
 
 static void show_help(void)
@@ -509,9 +585,9 @@ static void show_help(void)
 		"x^2 ,  ^ .",
 		"123: -> =  F<>D sqrt(",
 		"F3 video on/off",
+		"F4 voir l'autre calc",
 		"F5 nouvelle discuss.",
 		"MENU menu principal",
-		"IA seulement si USB!",
 		NULL,
 	};
 	int page = 0;
@@ -610,13 +686,13 @@ static void send_question(void)
 		log_append(usb_is_open()
 			? "[Lance calcia_server.py sur le PC]\n\n"
 			: "[Branche le cable USB]\n\n", -1);
-		follow = true;
+		own.follow = true;
 		return;
 	}
 	log_append("> ", 2);
 	log_append(input, input_len);
 	log_append("\n", 1);
-	follow = true;
+	own.follow = true;
 	if(send_text("ask", input, input_len)) {
 		busy = true;
 		busy_since = ticks;
@@ -631,9 +707,66 @@ static void new_chat(void)
 {
 	if(busy) send_text("cancel", "", 0);
 	busy = false;
-	log_clear();
+	convo_clear(&own);
 	log_append("Nouvelle discussion.\n\n", -1);
 	send_text("reset", "", 0);
+}
+
+static void toggle_video(void)
+{
+	video = !video;
+	log_append(video ? "[Video USB: on]\n\n" : "[Video USB: off]\n\n", -1);
+	own.follow = true;
+}
+
+static void go_menu(void)
+{
+	/* usb_close() first waits for pending transfers: a message that waits
+	   for a PC that is gone would freeze it. Drop that message (usb_close()
+	   clears the transfers right after waiting anyway, and usb_open() resets
+	   pipes and FIFOs). */
+	if(tx_busy()) {
+		usb_pipe_init_transfers();
+		tx_stage = TX_IDLE;
+		tx_flag = 0;
+	}
+	/* Give the USB module back to the OS while in the main menu */
+	usb_close();
+	pc_ready = false;
+	gint_osmenu();
+	usb_open(interfaces, GINT_CALL_NULL);
+}
+
+/* Keys of the other calculator's chat: it is read only, typing is off */
+static void handle_key_peer(int key)
+{
+	switch(key) {
+	case KEY_SHIFT:
+		shift = !shift;
+		return;
+	case KEY_F4:
+	case KEY_EXIT:
+		toggle_view();
+		break;
+	case KEY_UP:
+		scroll_by(shift ? -5 : -1);
+		break;
+	case KEY_DOWN:
+		scroll_by(shift ? 5 : 1);
+		break;
+	case KEY_F1:
+		show_help();
+		break;
+	case KEY_F3:
+		toggle_video();
+		break;
+	case KEY_MENU:
+		go_menu();
+		break;
+	default:
+		break;
+	}
+	shift = false;
 }
 
 static void handle_key(key_event_t ev)
@@ -645,6 +778,11 @@ static void handle_key(key_event_t ev)
 	if(repeat && key != KEY_UP && key != KEY_DOWN && key != KEY_LEFT
 		&& key != KEY_RIGHT && key != KEY_DEL)
 		return;
+
+	if(cur == &peer) {
+		handle_key_peer(key);
+		return;
+	}
 
 	switch(key) {
 	case KEY_SHIFT:
@@ -694,29 +832,16 @@ static void handle_key(key_event_t ev)
 		show_help();
 		break;
 	case KEY_F3:
-		video = !video;
-		log_append(video ? "[Video USB: on]\n\n" : "[Video USB: off]\n\n",
-			-1);
-		follow = true;
+		toggle_video();
+		break;
+	case KEY_F4:
+		toggle_view();
 		break;
 	case KEY_F5:
 		new_chat();
 		break;
 	case KEY_MENU:
-		/* usb_close() first waits for pending transfers: a message that
-		   waits for a PC that is gone would freeze it. Drop that message
-		   (usb_close() clears the transfers right after waiting anyway,
-		   and usb_open() resets pipes and FIFOs). */
-		if(tx_busy()) {
-			usb_pipe_init_transfers();
-			tx_stage = TX_IDLE;
-			tx_flag = 0;
-		}
-		/* Give the USB module back to the OS while in the main menu */
-		usb_close();
-		pc_ready = false;
-		gint_osmenu();
-		usb_open(interfaces, GINT_CALL_NULL);
+		go_menu();
 		break;
 	default:
 		for(int i = 0; keymap[i].key; i++) {
@@ -748,11 +873,12 @@ static void handle_key(key_event_t ev)
 
 int main(void)
 {
-	log_buf = malloc(LOG_SIZE);
+	own.buf = malloc(LOG_SIZE);
+	own.size = LOG_SIZE;
 	line_start = malloc(MAX_LINES * sizeof *line_start);
 	line_len = malloc(MAX_LINES * sizeof *line_len);
 	rx_buf = malloc(RX_SIZE);
-	if(!log_buf || !line_start || !line_len || !rx_buf) {
+	if(!own.buf || !line_start || !line_len || !rx_buf) {
 		dclear(C_WHITE);
 		dtext(1, 1, C_BLACK, "CalcIA: memoire");
 		dtext(1, 9, C_BLACK, "insuffisante.");
@@ -760,11 +886,18 @@ int main(void)
 		getkey();
 		return 1;
 	}
+	/* The other calculator's chat is optional: without memory for it, F4
+	   just shows an empty page */
+	peer.buf = malloc(PEER_SIZE);
+	peer.size = peer.buf ? PEER_SIZE : 0;
 
 	log_append(
 		"CalcIA - IA via USB\n"
 		"Branche le cable et lance calcia_server.py sur le PC.\n"
-		"F1: aide\n\n", -1);
+		"F1: aide  F4: l'autre calculatrice\n\n", -1);
+	convo_append(&peer,
+		"Ici: la discussion de l'autre calculatrice, en lecture "
+		"seule.\nRien pour l'instant.\n\n", -1);
 
 	dupdate_set_hook(GINT_CALL(video_hook));
 	usb_open(interfaces, GINT_CALL_NULL);

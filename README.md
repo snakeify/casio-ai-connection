@@ -36,6 +36,8 @@ que celui qui sert à streamer l'écran des Casio.
 | `host/calcia_server.py` | Le pont USB ↔ Claude Code et la fenêtre d'écran en direct |
 | `tools/build_on_kali.sh` | Installe la toolchain (fxSDK + gint) et compile `CalcIA.g1a` |
 | `tools/make_icon.py` | Regénère l'icône |
+| `tools/fake_peer.py` | Faux journal de « l'autre calculatrice », pour tester F4 seul |
+| `docs/messagerie.md` | Format du journal partagé, notes pour une TI-83 Premium CE |
 
 ## 1. Compiler l'add-in (VM Kali, une fois)
 
@@ -120,8 +122,44 @@ absent, `PC?` que le serveur n'est pas lancé, `OK` que tout est prêt, et
 | EXIT | Annuler la réponse en cours, ou effacer la ligne |
 | F1 | Aide |
 | F3 | Stream vidéo de l'écran : on/off |
+| F4 | Voir la discussion de l'autre calculatrice (lecture seule), F4 ou EXIT pour revenir |
 | F5 | Nouvelle discussion |
 | MENU | Menu principal (le lien se rétablit au retour) |
+
+## 6. Deux calculatrices : voir la discussion de l'autre (F4)
+
+Chaque PC écrit sa propre conversation dans un **journal**, et lit celui de
+l'autre **sans jamais y écrire**. Sur la calculatrice, **F4** affiche la
+discussion de l'autre en direct, en lecture seule : le clavier est bloqué, sauf
+↑ ↓ pour défiler. F4 ou EXIT ramène à sa propre discussion. Une `*` à côté de
+« CalcIA » signale un nouveau message de l'autre.
+
+```
+ Casio      ── USB ── PC 1 (Claude) ── écrit ──► claude.jsonl ── lu par PC 2
+ Autre calc ── USB ── PC 2 (Codex)  ── écrit ──► codex.jsonl  ── lu par PC 1
+                                   (lecture seule, par le partage réseau)
+```
+
+- Le journal est écrit par défaut dans `casio_poc\partage\<nom>.jsonl` (nom
+  donné par `--me`, `claude` par défaut). Ce dossier n'est jamais commité.
+- Pour suivre l'autre :
+
+  ```powershell
+  python host\calcia_server.py --peer \\PC-DE-L-AUTRE\partage\codex.jsonl
+  ```
+
+- Pour tester seul, un faux « Codex » écrit quelques messages :
+
+  ```powershell
+  python tools\fake_peer.py partage\codex.jsonl
+  python host\calcia_server.py --peer partage\codex.jsonl
+  ```
+
+- Partage réseau Windows : donne à l'autre un accès en **lecture** seulement.
+  Chacun n'écrit que chez soi, donc personne n'a besoin d'écrire chez l'autre.
+
+Le format du journal et les notes pour une autre calculatrice (TI-83 Premium CE)
+sont dans [docs/messagerie.md](docs/messagerie.md).
 
 ## Protocole
 
@@ -138,6 +176,9 @@ fait l'outil `fxlink` du fxSDK.
 | PC → calc | `calcia/chunk` | Un morceau de réponse (ASCII, 400 octets max) |
 | PC → calc | `calcia/done` / `calcia/error` | Fin de réponse / erreur |
 | calc → PC | `calcia/reset` / `calcia/cancel` | Nouvelle discussion / annuler |
+| PC → calc | `calcia/pclear` | Discussion de l'autre : son nom, on repart de zéro |
+| PC → calc | `calcia/pchunk` / `calcia/pnew` | Son historique / un nouveau message (allume la `*`) |
+| PC → calc | `calcia/pinfo` | `ok` ou `off` : son journal est joignable ou non |
 | calc → PC | `fxlink/video` | Copie de l'écran 128×64 (1 bit/pixel) à chaque `dupdate()` |
 
 La calculatrice n'envoie rien tant que le PC ne lui a pas dit `hello`. Chaque

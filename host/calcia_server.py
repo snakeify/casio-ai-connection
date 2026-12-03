@@ -9,7 +9,10 @@ What it does
   * finds the calculator on USB (VID 07cf, PID 6101, interface class ff/77),
   * answers its questions with `claude -p` (your Claude Code login, no API
     key), streaming the answer back to the calculator screen as it is written,
-  * shows the calculator screen live in a window (fxlink "video" frames).
+  * shows the calculator screen live in a window (fxlink "video" frames),
+  * writes the conversation to a journal file (partage/claude.jsonl) and, with
+    --peer, follows another PC's journal read only, so that F4 on the
+    calculator shows the other calculator's conversation.
 
 Usage
   python calcia_server.py               USB + live screen window
@@ -18,6 +21,8 @@ Usage
                                         21-column calculator rendering)
   python calcia_server.py --no-viewer   USB without the window
   python calcia_server.py --model haiku faster answers (default: sonnet)
+  python calcia_server.py --peer \\\\HIS-PC\\calcia\\codex.jsonl
+                                        also follow the other calculator
 """
 
 from __future__ import annotations
@@ -283,6 +288,139 @@ class ClaudeChat:
 
 
 # ---------------------------------------------------------------------------
+# Journals: two calculators watching each other
+#
+# Each PC appends its own conversation to <share>/<me>.jsonl and only ever
+# reads the other PC's journal (for example over a read-only Windows share).
+# One JSON object per line, UTF-8:
+#   {"v": 1, "from": "claude", "kind": "q", "text": "...", "ts": "..."}
+# kind: q (question), a (answer), err (error), new (new chat).
+# ---------------------------------------------------------------------------
+
+JOURNAL_VERSION = 1
+PEER_KEEP = 2800        # characters of the other chat sent to the calculator
+NO_PEER_TEXT = ("Pas d'autre calculatrice: lance le serveur du PC avec "
+                "--peer <journal de l'autre>.\n\n")
+
+
+class Journal:
+    """This PC's conversation, append only. Nobody else writes to it."""
+
+    def __init__(self, path: Path, me: str) -> None:
+        self.path = path
+        self.me = me
+        self.lock = threading.Lock()
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    def write(self, kind: str, text: str = "") -> None:
+        entry = {"v": JOURNAL_VERSION, "from": self.me, "kind": kind,
+                 "text": text, "ts": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with self.lock:
+            try:
+                with open(self.path, "a", encoding="utf-8", newline="\n") as f:
+                    f.write(line)
+            except OSError as exc:
+                print(f"[journal] ecriture impossible: {exc}", file=sys.stderr)
+
+
+def format_entry(entry: dict) -> str:
+    """A journal entry as calculator text (same look as the add-in's chat)."""
+    kind = entry.get("kind")
+    text = str(entry.get("text", ""))
+    if kind == "q":
+        return "> " + to_ascii(text).replace("\n", " ").strip() + "\n"
+    if kind == "a":
+        cleaner = CalcText()
+        return (cleaner.feed(text) + cleaner.flush()).strip() + "\n\n"
+    if kind == "err":
+        return "[Erreur] " + to_ascii(text).strip() + "\n\n"
+    if kind == "new":
+        return "[Nouvelle discussion]\n\n"
+    return ""
+
+
+def keep_tail(text: str, limit: int) -> str:
+    """The last `limit` characters of text, starting at a line if possible."""
+    if len(text) <= limit:
+        return text
+    tail = text[-limit:]
+    cut = tail.find("\n")
+    return tail[cut + 1:] if 0 <= cut < len(tail) - 1 else tail
+
+
+class PeerWatcher:
+    """Follows the other PC's journal, read only: the file is opened in read
+    mode and never written to.
+
+    on_new(entries, calc_text, initial) is called, with the lock held, for
+    each batch of new entries (initial: what the file held when first read);
+    on_state(online) when the file becomes reachable or not."""
+
+    def __init__(self, path: str, name: str, on_new, on_state) -> None:
+        self.path = path
+        self.name = name
+        self.on_new = on_new
+        self.on_state = on_state
+        self.lock = threading.Lock()
+        self.text = ""              # Last PEER_KEEP characters, calculator text
+        self.online: bool | None = None
+        self.offset = 0
+        self.partial = b""
+        self.initial = True
+
+    def run(self) -> None:
+        while True:
+            try:
+                self.poll()
+            except Exception as exc:        # never let the thread die
+                print(f"[{self.name}] {exc}", file=sys.stderr)
+            time.sleep(1)
+
+    def poll(self) -> None:
+        try:
+            size = os.path.getsize(self.path)
+            data = b""
+            if size < self.offset:          # file replaced: start over
+                self.offset, self.partial = 0, b""
+                with self.lock:
+                    self.text = ""
+            if size > self.offset:
+                with open(self.path, "rb") as f:
+                    f.seek(self.offset)
+                    data = f.read(size - self.offset)
+                self.offset += len(data)
+            online = True
+        except OSError:
+            data, online = b"", False
+        if online != self.online:
+            self.online = online
+            self.on_state(online)
+        if not online:
+            return
+        initial, self.initial = self.initial, False
+        if not data:
+            return
+
+        lines = (self.partial + data).split(b"\n")
+        self.partial = lines.pop()          # an incomplete last line waits
+        entries = []
+        for raw in lines:
+            try:
+                entry = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+        if not entries:
+            return
+        added = keep_tail("".join(format_entry(e) for e in entries), PEER_KEEP)
+        with self.lock:
+            self.text = keep_tail(self.text + added, PEER_KEEP)
+            self.on_new(entries, added, initial)
+
+
+# ---------------------------------------------------------------------------
 # USB: the fxlink protocol over gint's bulk interface
 # ---------------------------------------------------------------------------
 
@@ -467,6 +605,7 @@ class Viewer:
         self.text.tag_configure("q", foreground="#8ab4f8")
         self.text.tag_configure("info", foreground="#9aa0a6")
         self.text.tag_configure("err", foreground="#f28b82")
+        self.text.tag_configure("peer", foreground="#c58af9")
         self.frames = 0
         self.fps_time = time.time()
         self.root.after(30, self.poll)
@@ -504,7 +643,7 @@ class Viewer:
                     latest_frame = payload          # only draw the newest one
                 elif kind == "status":
                     self.status.configure(text=payload)
-                elif kind in ("q", "info", "err"):
+                elif kind in ("q", "info", "err", "peer"):
                     self.add_text(payload, kind)
                 elif kind == "a":
                     self.add_text(payload)
@@ -526,20 +665,99 @@ class Viewer:
 # Bridge: USB messages <-> Claude
 # ---------------------------------------------------------------------------
 
+def describe_entry(name: str, entry: dict) -> str:
+    """A journal entry for the PC window and the terminal (accents kept)."""
+    kind, text = entry.get("kind"), str(entry.get("text", "")).strip()
+    if kind == "q":
+        return f"\n[{name}] > {text}\n"
+    if kind == "a":
+        return f"[{name}] {text}\n"
+    if kind == "err":
+        return f"[{name}] [erreur] {text}\n"
+    if kind == "new":
+        return f"\n[{name}] nouvelle discussion\n"
+    return ""
+
+
 class Bridge:
-    def __init__(self, chat: ClaudeChat, events: queue.Queue | None) -> None:
+    def __init__(self, chat: ClaudeChat, events: queue.Queue | None,
+                 journal: Journal | None = None, peer: PeerWatcher | None = None) -> None:
         self.chat = chat
         self.events = events
+        self.journal = journal
+        self.peer = peer
         self.link: CalcLink | None = None
         self.worker: threading.Thread | None = None
         self.calc_said_hello = False
+        self.peer_synced = False    # The calculator has the other chat
+        if peer:
+            peer.on_new = self.on_peer_new
+            peer.on_state = self.on_peer_state
+
+    def note(self, kind: str, text: str = "") -> None:
+        if self.journal:
+            self.journal.write(kind, text)
+
+    # --- The other calculator ---------------------------------------------
+
+    def send_peer_all(self) -> None:
+        """Give the calculator the other chat from the start. Runs in its own
+        thread so that the USB reading loop never waits on it."""
+        link = self.link
+        try:
+            if self.peer is None:
+                link.send("pclear", b"")
+                link.send("pchunk", NO_PEER_TEXT.encode("ascii"))
+                link.send("pinfo", b"off")
+                return
+            with self.peer.lock:
+                name = self.peer.name.upper()[:10].encode("ascii", "replace")
+                link.send("pclear", name)
+                data = self.peer.text.encode("ascii", "replace")
+                if not data:
+                    data = b"Rien pour l'instant.\n\n"
+                for i in range(0, len(data), 400):
+                    link.send("pchunk", data[i:i + 400])
+                link.send("pinfo", b"ok" if self.peer.online else b"off")
+                self.peer_synced = True
+        except Exception as exc:
+            self.log(f"[USB] envoi de l'autre discussion impossible: {exc}")
+
+    def on_peer_new(self, entries: list, calc_text: str, initial: bool) -> None:
+        name = self.peer.name.upper()
+        # What the journal held when first read is history, unless the
+        # calculator was already connected: then it is news for it too
+        if initial and not self.peer_synced:
+            self.log(f"[{name}] {len(entries)} message(s) deja dans son journal")
+            return
+        for entry in entries:
+            text = describe_entry(name, entry)
+            if text:
+                self.emit("peer", text)
+        if not self.peer_synced or not calc_text:
+            return
+        try:
+            data = calc_text.encode("ascii", "replace")
+            for i in range(0, len(data), 400):
+                self.link.send("pnew", data[i:i + 400])
+        except Exception as exc:
+            self.log(f"[USB] message de {name} non transmis: {exc}")
+
+    def on_peer_state(self, online: bool) -> None:
+        name = self.peer.name.upper()
+        self.log(f"[{name}] journal {'joignable' if online else 'injoignable'}: {self.peer.path}")
+        if self.peer_synced:
+            try:
+                self.link.send("pinfo", b"ok" if online else b"off")
+            except Exception:
+                pass
 
     def emit(self, kind: str, payload) -> None:
         if self.events is not None:
             self.events.put((kind, payload))
         if kind == "status":
             print(f"* {payload}")
-        elif kind == "info":
+        elif kind in ("info", "peer"):
             print(payload.rstrip())
         elif kind == "err":
             print(payload.rstrip(), file=sys.stderr)
@@ -588,6 +806,7 @@ class Bridge:
                 self.log(f"[USB] lien perdu: {exc}")
             finally:
                 self.chat.cancel()
+                self.peer_synced = False
                 self.link.close()
                 last_state = None
                 self.calc_said_hello = False
@@ -623,11 +842,15 @@ class Bridge:
             if not self.calc_said_hello:
                 self.emit("status", f"Connecte: {text}")
                 self.log(f"[USB] calculatrice connectee ({text})")
+                # The other chat, for F4 (an older add-in ignores it)
+                self.peer_synced = False
+                threading.Thread(target=self.send_peer_all, daemon=True).start()
             self.calc_said_hello = True
         elif typ == "ask":
             self.start_answer(text)
         elif typ == "reset":
             self.chat.reset()
+            self.note("new")
             self.log("[nouvelle discussion]")
         elif typ == "cancel":
             self.chat.cancel()
@@ -640,6 +863,7 @@ class Bridge:
             self.chat.cancel()
             self.worker.join(timeout=5)
         self.emit("q", f"\n> {question}\n")
+        self.note("q", question)
         self.worker = threading.Thread(target=self.answer, args=(question,), daemon=True)
         self.worker.start()
 
@@ -647,6 +871,7 @@ class Bridge:
         link = self.link
         cleaner = CalcText()
         pending = []
+        written = []                    # the whole answer, for the journal
         last_send = time.time()
 
         def push(text: str, force: bool = False) -> None:
@@ -662,17 +887,27 @@ class Bridge:
                 last_send = time.time()
 
         def on_text(delta: str) -> None:
+            written.append(delta)
             self.emit("a", delta)
             push(cleaner.feed(delta))
 
+        answered = False
         try:
             self.chat.ask(question, on_text)
+            self.note("a", "".join(written))
+            answered = True
             push(cleaner.flush(), force=True)
             link.send("done")
             self.emit("a", "\n")
         except Exception as exc:
             if str(exc) == "annule":
+                if not answered:
+                    self.note("a", ("".join(written) + " [annule]").strip())
                 return
+            if not answered:
+                if written:
+                    self.note("a", "".join(written))
+                self.note("err", str(exc))
             self.emit("err", f"[erreur] {exc}\n")
             try:
                 link.send("error", to_ascii(str(exc))[:300].encode("ascii", "replace"))
@@ -684,7 +919,28 @@ class Bridge:
 # Console mode: no calculator, same pipeline
 # ---------------------------------------------------------------------------
 
-def console(chat: ClaudeChat) -> None:
+def console(chat: ClaudeChat, journal: Journal | None, peer: PeerWatcher | None) -> None:
+    def note(kind: str, text: str = "") -> None:
+        if journal:
+            journal.write(kind, text)
+
+    if peer:
+        name = peer.name.upper()
+
+        def on_new(entries, _calc_text, initial):
+            if initial:
+                print(f"[{name}] {len(entries)} message(s) deja dans son journal")
+                return
+            for entry in entries:
+                text = describe_entry(name, entry)
+                if text:
+                    print(text.rstrip("\n"), flush=True)
+
+        peer.on_new = on_new
+        peer.on_state = lambda online: print(
+            f"[{name}] journal {'joignable' if online else 'injoignable'}: {peer.path}")
+        threading.Thread(target=peer.run, daemon=True).start()
+
     print("Mode console: tape une question comme sur la calculatrice "
           "(vide = quitter, /new = nouvelle discussion).")
     while True:
@@ -696,8 +952,10 @@ def console(chat: ClaudeChat) -> None:
             break
         if question == "/new":
             chat.reset()
+            note("new")
             print("[nouvelle discussion]")
             continue
+        note("q", question)
         cleaner = CalcText()
         calc_text = []
         t0 = time.time()
@@ -710,10 +968,12 @@ def console(chat: ClaudeChat) -> None:
             calc_text.append(cleaner.feed(delta))
 
         try:
-            chat.ask(question, on_text)
+            answer = chat.ask(question, on_text)
         except RuntimeError as exc:
+            note("err", str(exc))
             print(f"\n[erreur] {exc}")
             continue
+        note("a", answer)
         calc_text.append(cleaner.flush())
         total = time.time() - t0
         rendered = wrap_like_calc("".join(calc_text))
@@ -733,19 +993,41 @@ def main() -> None:
                     help=f"modele Claude (defaut: {DEFAULT_MODEL}; ex: haiku, opus)")
     ap.add_argument("--effort", help="niveau d'effort (low, medium, high)")
     ap.add_argument("--claude", help="chemin vers l'executable claude")
+    ap.add_argument("--me", default="claude",
+                    help="ton nom, et celui de ton journal <nom>.jsonl (defaut: claude)")
+    ap.add_argument("--share", default=str(HERE.parent / "partage"),
+                    help="dossier ou ecrire ton journal (defaut: casio_poc/partage)")
+    ap.add_argument("--no-journal", action="store_true", help="n'ecrire aucun journal")
+    ap.add_argument("--peer", metavar="FICHIER",
+                    help="journal de l'autre calculatrice, lu sans jamais y ecrire "
+                         r"(ex: \\PC-DE-L-AUTRE\calcia_partage\codex.jsonl)")
+    ap.add_argument("--peer-name", help="nom affiche pour l'autre (defaut: nom du fichier)")
     args = ap.parse_args()
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
+    journal = None
+    if not args.no_journal:
+        journal = Journal(Path(args.share) / f"{args.me}.jsonl", args.me)
+        print(f"Journal: {journal.path}")
+    peer = None
+    if args.peer:
+        if journal and Path(args.peer).resolve() == journal.path.resolve():
+            sys.exit("--peer est ton propre journal: donne celui de l'autre calculatrice.")
+        peer = PeerWatcher(args.peer, args.peer_name or Path(args.peer).stem,
+                           on_new=lambda *a: None, on_state=lambda *a: None)
+
     chat = ClaudeChat(args.claude or find_claude(), args.model, args.effort)
     if args.console:
-        console(chat)
+        console(chat, journal, peer)
         return
 
     events: queue.Queue | None = None if args.no_viewer else queue.Queue()
-    bridge = Bridge(chat, events)
+    bridge = Bridge(chat, events, journal, peer)
+    if peer:
+        threading.Thread(target=peer.run, daemon=True).start()
     threading.Thread(target=bridge.usb_loop, daemon=True).start()
     print("CalcIA: pont USB demarre (Ctrl+C pour quitter).")
     try:
