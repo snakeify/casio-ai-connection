@@ -11,8 +11,14 @@ find_package(Gint 2.10 REQUIRED)
 set(SOURCES
   src/main.c
 )
+# Zoom levels (tools/make_fonts.py draws them)
+set(ASSETS_fx
+  assets-fx/font4x6.png
+  assets-fx/font3x5.png
+)
+fxconv_declare_assets(${ASSETS_fx} WITH_METADATA)
 
-add_executable(calcia ${SOURCES})
+add_executable(calcia ${SOURCES} ${ASSETS_fx})
 target_compile_options(calcia PRIVATE -Wall -Wextra -Os -g -flto)
 target_link_libraries(calcia Gint::Gint)
 

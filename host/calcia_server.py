@@ -199,14 +199,34 @@ class ClaudeChat:
         self.session_id: str | None = None
         self.proc: subprocess.Popen | None = None
         self.cancelled = False
-        self.workdir = HERE / "claude_workdir"
-        self.workdir.mkdir(exist_ok=True)
+        # Outside the repository on purpose: inside it, Claude Code would load
+        # the project's memory and CLAUDE.md, and the calculator's AI would
+        # know (and could repeat) things about this PC and project
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        self.workdir = base / "CalcIA" / "claude_workdir"
+        self.workdir.mkdir(parents=True, exist_ok=True)
         self.prompt_file = self.workdir / "system_prompt.txt"
         self.prompt_file.write_text(SYSTEM_PROMPT, encoding="utf-8")
+        # The calculator's own chat goes on across server restarts, until F5
+        self.session_file = self.workdir / "session.txt"
+        try:
+            self.session_id = self.session_file.read_text(encoding="ascii").strip() or None
+        except OSError:
+            pass
+
+    def save_session(self) -> None:
+        try:
+            if self.session_id:
+                self.session_file.write_text(self.session_id, encoding="ascii")
+            else:
+                self.session_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def reset(self) -> None:
         self.cancel()
         self.session_id = None
+        self.save_session()
 
     def cancel(self) -> None:
         self.cancelled = True
@@ -217,6 +237,24 @@ class ClaudeChat:
     def ask(self, question: str, on_text) -> str:
         """Ask a question; on_text(delta) gets the answer while it is written.
         Returns the whole answer. Raises RuntimeError on failure."""
+        resumed = self.session_id is not None
+        got_text = []
+        def on_text_seen(delta: str) -> None:
+            got_text.append(delta)
+            on_text(delta)
+        try:
+            answer = self._ask(question, on_text_seen)
+        except RuntimeError as exc:
+            # A saved session that cannot be resumed any more (deleted, too
+            # old): start a fresh one instead of failing forever
+            if str(exc) == "annule" or not resumed or got_text:
+                raise
+            self.session_id = None
+            answer = self._ask(question, on_text)
+        self.save_session()
+        return answer
+
+    def _ask(self, question: str, on_text) -> str:
         cmd = [self.claude, "-p",
                "--output-format", "stream-json", "--verbose",
                "--include-partial-messages",
@@ -233,6 +271,7 @@ class ClaudeChat:
         env = dict(os.environ)
         for var in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"):
             env.pop(var, None)
+        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"   # no memory of your projects
 
         self.cancelled = False
         self.proc = subprocess.Popen(
@@ -294,7 +333,8 @@ class ClaudeChat:
 # reads the other PC's journal (for example over a read-only Windows share).
 # One JSON object per line, UTF-8:
 #   {"v": 1, "from": "claude", "kind": "q", "text": "...", "ts": "..."}
-# kind: q (question), a (answer), err (error), new (new chat).
+# kind: q (question), a (answer), err (error), new (new chat), msg (text
+# injected with tools/inject.py: shown on screen and given to the AI).
 #
 # Next to it, <share>/<me>.alive is the heartbeat: rewritten every
 # HEARTBEAT_EVERY seconds while the server runs,
@@ -311,6 +351,10 @@ HEARTBEAT_LOST = 20     # no change for this long: the other side is gone
 NO_PEER_TEXT = ("Pas d'autre calculatrice: lance le serveur du PC avec "
                 "--peer <journal de l'autre>.\n\n")
 WAITING_TEXT = "En attente de l'autre calculatrice...\n\n"
+HISTORY_KEEP = 3000     # characters of our own past chat shown at start
+MSG_SHOWN = 1200        # an injected text longer than this is cut on screen
+                        # (the AI still gets all of it)
+WELCOME_TEXT = "CalcIA pret. F1 aide, F2 zoom, F4 l'autre calculatrice.\n\n"
 
 # State of the other side, as sent to the calculator (calcia/pinfo)
 PEER_STATES = {
@@ -330,9 +374,9 @@ class Journal:
         self.lock = threading.Lock()
         path.parent.mkdir(parents=True, exist_ok=True)
 
-    def write(self, kind: str, text: str = "") -> None:
+    def write(self, kind: str, text: str = "", **extra) -> None:
         entry = {"v": JOURNAL_VERSION, "from": self.me, "kind": kind,
-                 "text": text, "ts": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                 "text": text, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), **extra}
         line = json.dumps(entry, ensure_ascii=False) + "\n"
         with self.lock:
             try:
@@ -389,7 +433,85 @@ def format_entry(entry: dict) -> str:
         return "[Erreur] " + to_ascii(text).strip() + "\n\n"
     if kind == "new":
         return "[Nouvelle discussion]\n\n"
+    if kind == "msg":
+        text = to_ascii(text).strip()
+        if len(text) > MSG_SHOWN:
+            text = f"{text[:MSG_SHOWN].rstrip()} [...] ({len(text)} car.)"
+        return "[Texte] " + text + "\n\n"
     return ""
+
+
+def read_journal(path: Path) -> list[dict]:
+    """Every entry of a journal (an empty list if there is none yet)."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return []
+    entries = []
+    for line in raw.split(b"\n"):
+        try:
+            entry = json.loads(line.decode("utf-8"))
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
+
+BANNER_DIR = HERE.parent / "banner"
+
+
+def read_text_file(path: Path) -> str:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    for encoding in ("utf-8-sig", "cp1252"):
+        try:
+            return raw.decode(encoding).strip()
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace").strip()
+
+
+def banner_texts() -> list[str]:
+    """The .txt files of casio_poc/banner, in name order: injected at the
+    start of every new chat."""
+    texts = [read_text_file(path) for path in sorted(BANNER_DIR.glob("*.txt"))]
+    return [text for text in texts if text]
+
+
+def start_new_chat(journal: "Journal") -> list[str]:
+    """Begin a new chat in the journal (unless it is already empty), then
+    inject the banner texts. Returns those texts."""
+    entries = read_journal(journal.path)
+    last_new = max((i for i, e in enumerate(entries) if e.get("kind") == "new"), default=-1)
+    if entries and last_new < len(entries) - 1:
+        journal.write("new")
+    texts = banner_texts()
+    for text in texts:
+        journal.write("msg", text, src="banner")
+    return texts
+
+
+def session_texts(entries: list[dict]) -> list[str]:
+    """The texts injected since the last new chat: the AI gets them."""
+    texts: list[str] = []
+    for entry in entries:
+        if entry.get("kind") == "new":
+            texts = []
+        elif entry.get("kind") == "msg":
+            texts.append(str(entry.get("text", "")))
+    return texts
+
+
+def with_context(question: str, texts: list[str]) -> str:
+    """The question for the AI, with the injected texts it has not seen."""
+    if not texts:
+        return question
+    joined = "\n\n".join(texts)
+    return ("Textes ajoutes a la session par l'utilisateur (sers-t'en pour "
+            f"repondre):\n<<<\n{joined}\n>>>\n\nQuestion: {question}")
 
 
 def keep_tail(text: str, limit: int) -> str:
@@ -788,10 +910,127 @@ class Bridge:
         if peer:
             peer.on_new = self.on_peer_new
             peer.on_state = self.on_peer_state
+        # Texts injected since the last new chat (tools/inject.py), and how
+        # many of them the current Claude session has already been given
+        self.own_lock = threading.Lock()
+        self.own_synced = False     # The calculator has our past chat
+        self.held: list[str] = []   # Injected texts waiting for an answer to end
+        self.answering = False
+        self.context: list[str] = []
+        self.context_sent = 0
+        self.journal_offset = 0
+        if journal:
+            self.context = session_texts(read_journal(journal.path))
+            try:
+                self.journal_offset = journal.path.stat().st_size
+            except OSError:
+                pass
 
     def note(self, kind: str, text: str = "") -> None:
         if self.journal:
             self.journal.write(kind, text)
+
+    # --- Our own past chat, and injected texts ----------------------------
+
+    def send_history(self) -> None:
+        """Give the calculator our chat as the journal has it: what was said
+        before this session, then live."""
+        text = ""
+        if self.journal:
+            entries = read_journal(self.journal.path)
+            text = keep_tail("".join(format_entry(e) for e in entries), HISTORY_KEEP)
+        text += (f"--- {time.strftime('%H:%M')} ---\n\n" if text else WELCOME_TEXT)
+        data = text.encode("ascii", "replace")
+        with self.own_lock:
+            self.link.send("hclear")
+            for i in range(0, len(data), 400):
+                self.link.send("hchunk", data[i:i + 400])
+            self.own_synced = True
+
+    def follow_journal(self) -> None:
+        """Pick up the texts that tools/inject.py appends to our journal."""
+        while True:
+            time.sleep(1)
+            try:
+                size = self.journal.path.stat().st_size
+                if size <= self.journal_offset:
+                    self.journal_offset = min(self.journal_offset, size)
+                    continue
+                with open(self.journal.path, "rb") as f:
+                    f.seek(self.journal_offset)
+                    data = f.read(size - self.journal_offset)
+            except OSError:
+                continue
+            end = data.rfind(b"\n") + 1          # complete lines only
+            self.journal_offset += end
+            for line in data[:end].split(b"\n"):
+                try:
+                    entry = json.loads(line.decode("utf-8"))
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and entry.get("kind") == "msg":
+                    self.on_injected(str(entry.get("text", "")), format_entry(entry))
+
+    def watch_banner(self) -> None:
+        """A .txt file added to casio_poc/banner while the server runs is
+        injected at once (and, like the others, at every new chat)."""
+        seen = {p.name for p in BANNER_DIR.glob("*.txt")}
+        sizes: dict[str, int] = {}
+        while True:
+            time.sleep(1)
+            try:
+                current = {p.name: p.stat().st_size for p in BANNER_DIR.glob("*.txt")}
+            except OSError:
+                continue
+            for name in sorted(current):
+                if name in seen:
+                    continue
+                if sizes.get(name) != current[name]:
+                    sizes[name] = current[name]   # still being written: wait
+                    continue
+                seen.add(name)
+                sizes.pop(name, None)
+                text = read_text_file(BANNER_DIR / name)
+                if text:
+                    self.journal.write("msg", text, src="banner")
+                    self.log(f"[banner] nouveau fichier injecte: {name}")
+            seen &= set(current)        # deleted then added again: new again
+
+    def on_injected(self, text: str, calc_text: str) -> None:
+        self.context.append(text)
+        self.emit("info", f"\n[texte injecte] {text[:300]}\n")
+        with self.own_lock:
+            if self.answering:
+                self.held.append(calc_text)      # after the answer, not inside
+            else:
+                self.send_own(calc_text)
+
+    def send_own(self, calc_text: str) -> None:
+        """Called with own_lock held."""
+        if not self.own_synced:
+            return                  # the next send_history will include it
+        try:
+            data = calc_text.encode("ascii", "replace")
+            for i in range(0, len(data), 400):
+                self.link.send("hchunk", data[i:i + 400])
+        except Exception as exc:
+            self.log(f"[USB] texte injecte non transmis: {exc}")
+
+    def flush_held(self) -> None:
+        with self.own_lock:
+            self.answering = False
+            for calc_text in self.held:
+                self.send_own(calc_text)
+            self.held.clear()
+
+    def sync_calc(self) -> None:
+        """Everything a calculator needs when it connects. Runs in its own
+        thread so that the USB reading loop never waits on it."""
+        try:
+            self.send_history()
+        except Exception as exc:
+            self.log(f"[USB] envoi de l'historique impossible: {exc}")
+        self.send_peer_all()
 
     # --- The other calculator ---------------------------------------------
 
@@ -903,6 +1142,7 @@ class Bridge:
             finally:
                 self.chat.cancel()
                 self.peer_synced = False
+                self.own_synced = False
                 self.link.close()
                 last_state = None
                 self.calc_said_hello = False
@@ -938,15 +1178,20 @@ class Bridge:
             if not self.calc_said_hello:
                 self.emit("status", f"Connecte: {text}")
                 self.log(f"[USB] calculatrice connectee ({text})")
-                # The other chat, for F4 (an older add-in ignores it)
-                self.peer_synced = False
-                threading.Thread(target=self.send_peer_all, daemon=True).start()
+                # Our past chat, then the other one for F4 (an older
+                # add-in ignores what it does not know)
+                self.peer_synced = self.own_synced = False
+                threading.Thread(target=self.sync_calc, daemon=True).start()
             self.calc_said_hello = True
         elif typ == "ask":
             self.start_answer(text)
         elif typ == "reset":
             self.chat.reset()
-            self.note("new")
+            self.context, self.context_sent = [], 0
+            if self.journal:
+                n = len(start_new_chat(self.journal))   # follow_journal shows them
+                if n:
+                    self.log(f"[banner] {n} texte(s) injecte(s)")
             self.log("[nouvelle discussion]")
         elif typ == "cancel":
             self.chat.cancel()
@@ -960,6 +1205,8 @@ class Bridge:
             self.worker.join(timeout=5)
         self.emit("q", f"\n> {question}\n")
         self.note("q", question)
+        with self.own_lock:
+            self.answering = True
         self.worker = threading.Thread(target=self.answer, args=(question,), daemon=True)
         self.worker.start()
 
@@ -987,9 +1234,14 @@ class Bridge:
             self.emit("a", delta)
             push(cleaner.feed(delta))
 
+        # A new Claude session gets every injected text of this chat, an
+        # ongoing one only those it has not seen yet
+        texts = self.context if self.chat.session_id is None else self.context[self.context_sent:]
+        given = len(self.context)
         answered = False
         try:
-            self.chat.ask(question, on_text)
+            self.chat.ask(with_context(question, texts), on_text)
+            self.context_sent = given
             self.note("a", "".join(written))
             answered = True
             push(cleaner.flush(), force=True)
@@ -1009,6 +1261,8 @@ class Bridge:
                 link.send("error", to_ascii(str(exc))[:300].encode("ascii", "replace"))
             except Exception:
                 pass
+        finally:
+            self.flush_held()
 
 
 # ---------------------------------------------------------------------------
@@ -1036,6 +1290,14 @@ def console(chat: ClaudeChat, journal: Journal | None, peer: PeerWatcher | None)
         peer.on_state = lambda state: print(f"[{name}] {PEER_STATES[state]}")
         threading.Thread(target=peer.run, daemon=True).start()
 
+    # A fresh Claude session is a new chat: it starts with the banner texts
+    if journal and chat.session_id is None:
+        start_new_chat(journal)
+    # Texts injected since the last new chat (banner, tools/inject.py)
+    context = session_texts(read_journal(journal.path)) if journal else []
+    if context:
+        print(f"[{len(context)} texte(s) injecte(s) seront donnes a l'IA]")
+
     print("Mode console: tape une question comme sur la calculatrice "
           "(vide = quitter, /new = nouvelle discussion).")
     while True:
@@ -1047,7 +1309,7 @@ def console(chat: ClaudeChat, journal: Journal | None, peer: PeerWatcher | None)
             break
         if question == "/new":
             chat.reset()
-            note("new")
+            context = start_new_chat(journal) if journal else []
             print("[nouvelle discussion]")
             continue
         note("q", question)
@@ -1063,7 +1325,8 @@ def console(chat: ClaudeChat, journal: Journal | None, peer: PeerWatcher | None)
             calc_text.append(cleaner.feed(delta))
 
         try:
-            answer = chat.ask(question, on_text)
+            answer = chat.ask(with_context(question, context), on_text)
+            context = []
         except RuntimeError as exc:
             note("err", str(exc))
             print(f"\n[erreur] {exc}")
@@ -1128,6 +1391,16 @@ def main() -> None:
 
     events: queue.Queue | None = None if args.no_viewer else queue.Queue()
     bridge = Bridge(chat, events, journal, peer)
+    if journal:
+        # No saved Claude session: this is a new chat, with the banner texts
+        # (follow_journal picks them up like any injected text)
+        if chat.session_id is None:
+            bridge.context = []
+            start_new_chat(journal)
+        threading.Thread(target=bridge.follow_journal, daemon=True).start()
+        threading.Thread(target=bridge.watch_banner, daemon=True).start()
+        if bridge.context:
+            print(f"{len(bridge.context)} texte(s) injecte(s) seront donnes a l'IA.")
     if heartbeat:
         heartbeat.calc_connected = lambda: bridge.calc_said_hello
     if peer:

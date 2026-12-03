@@ -1,0 +1,15 @@
+font4x6.png:
+  name: font4x6
+  type: font
+  charset: ascii
+  grid.size: 4x6
+  grid.padding: 1
+  grid.border: 0
+
+font3x5.png:
+  name: font3x5
+  type: font
+  charset: ascii
+  grid.size: 3x5
+  grid.padding: 1
+  grid.border: 0

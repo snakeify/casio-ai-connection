@@ -3,7 +3,7 @@ __pycache__/
 *.pyc
 .venv/
 
-# Claude Code working folder of the bridge (sessions, prompt copy)
+# Old Claude Code working folder of the bridge (now in %LOCALAPPDATA%\CalcIA)
 host/claude_workdir/
 host/captures/
 
@@ -13,3 +13,6 @@ partage/
 # fxSDK build folders
 calc/build-fx/
 calc/build-cg/
+
+# Banner texts (injected at every new chat): personal, never in git
+banner/*.txt

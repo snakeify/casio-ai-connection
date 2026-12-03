@@ -13,13 +13,16 @@
      calc -> PC   calcia/hello  calcia/ask  calcia/reset  calcia/cancel
                   fxlink/video  (copy of the screen after every dupdate())
      PC -> calc   calcia/hello  calcia/chunk  calcia/done  calcia/error
+                  calcia/hclear calcia/hchunk (our chat so far, from the
+                                journal, and text injected into it)
                   calcia/pclear (other calculator: name, start over)
                   calcia/pchunk (its conversation so far)
                   calcia/pnew   (a new message of it)
                   calcia/pinfo  (its state: wait, pc, ok, off or none)
 
    Keys
-     ALPHA / F2   input mode: abc -> ABC -> 123
+     ALPHA        input mode: abc -> ABC -> 123
+     F2           zoom: 100% (21 columns) -> 80% (25) -> 60% (32)
      SHIFT        next key only: other case (abc/ABC) or a letter (123)
      EXE / F6     send          DEL      delete       AC/ON  clear line
      LEFT/RIGHT   move cursor   UP/DOWN  scroll       EXIT   cancel/clear
@@ -39,7 +42,7 @@
 #include <stdint.h>
 
 #define APP          "calcia"
-#define HELLO_TEXT   "CalcIA 1.2 Graph35+E II"
+#define HELLO_TEXT   "CalcIA 1.3 Graph35+E II"
 
 /* gint internal (src/usb/usb_private.h, exported by libgint): clears the
    state of every USB transfer. Used to drop a message stuck waiting for a PC
@@ -57,10 +60,30 @@ static uint32_t to_le32(uint32_t x)
 // Screen geometry (font5x7: 5 px glyphs + 1 px spacing, 8 px per line)
 //---
 
-#define CHAR_W   6
-#define LINE_H   8
-#define COLS     21
 #define CHAT_Y0  9
+
+/* Zoom levels (F2). The status bar always uses gint's 5x7 font; the chat
+   and the input line use the font of the zoom level. tools/make_fonts.py
+   draws the two small fonts. */
+extern font_t font4x6, font3x5;
+struct zoom {
+	font_t const *font;   /* NULL: gint's 5x7 font */
+	char const *name;
+	int char_w;           /* Glyph + 1 px of spacing */
+	int line_h;           /* Distance between two lines */
+	int glyph_h;
+};
+static struct zoom const zooms[] = {
+	{ NULL,     "100%", 6, 8, 7 },     /* 21 columns */
+	{ &font4x6, "80%",  5, 7, 6 },     /* 25 columns */
+	{ &font3x5, "60%",  4, 6, 5 },     /* 32 columns */
+};
+#define ZOOMS ((int)(sizeof zooms / sizeof zooms[0]))
+static int zoom = 0;
+#define Z      (zooms[zoom])
+#define COLS   (DWIDTH / Z.char_w)
+#define CHAR_W (Z.char_w)
+#define LINE_H (Z.line_h)
 
 //---
 // State
@@ -199,6 +222,13 @@ static void rewrap(void)
 		line_count++;
 	}
 	wrap_dirty = false;
+}
+
+/* F2: 100% -> 80% -> 60% -> 100% */
+static void next_zoom(void)
+{
+	zoom = (zoom + 1) % ZOOMS;
+	wrap_dirty = true;
 }
 
 /* F4: our chat <-> the other calculator's chat */
@@ -373,6 +403,13 @@ static void handle_message(usb_fxlink_header_t const *h)
 		log_append(buf, kept);
 		finish_answer();
 	}
+	else if(!strncmp(h->type, "hclear", 16)) {
+		/* The PC sends our chat again, from its journal */
+		convo_clear(&own);
+	}
+	else if(!strncmp(h->type, "hchunk", 16)) {
+		log_append(buf, kept);
+	}
 	else if(!strncmp(h->type, "pclear", 16)) {
 		/* The PC sends the other calculator's chat again from the start */
 		int n = 0;
@@ -463,9 +500,16 @@ static int input_lines(void)
 	return total > 3 ? 3 : total;
 }
 
+/* Top of the input area, which sits at the bottom of the screen */
+static int input_top(void)
+{
+	return DHEIGHT - input_lines() * LINE_H + (LINE_H - Z.glyph_h);
+}
+
+/* Chat lines between the status bar and the dotted separator */
 static int chat_lines(void)
 {
-	return 6 - (input_lines() - 1);
+	return (input_top() - 1 - CHAT_Y0 + 1) / LINE_H;
 }
 
 static void render(void)
@@ -505,9 +549,12 @@ static void render(void)
 	dtext_opt(DWIDTH - 2, 1, C_WHITE, C_NONE, DTEXT_RIGHT, DTEXT_TOP,
 		status, -1);
 
+	/* Everything below the status bar uses the font of the zoom level */
+	font_t const *old_font = dfont(Z.font);
+
 	/* Input area: ">" + input, 1 to 3 lines, cursor always visible */
 	int in_lines = input_lines();
-	int input_y = 57 - (in_lines - 1) * LINE_H;
+	int input_y = input_top();
 	int sep_y = input_y - 1;
 
 	if(cur == &peer) {
@@ -539,7 +586,8 @@ static void render(void)
 			int cx = ((cursor + 1) % COLS) * CHAR_W;
 			int cy = input_y + cl * LINE_H;
 			if(cl >= 0 && cl < in_lines)
-				drect(cx, cy, cx + CHAR_W - 1, cy + 6, C_INVERT);
+				drect(cx, cy, cx + CHAR_W - 1, cy + Z.glyph_h - 1,
+					C_INVERT);
 		}
 	}
 	for(int x = 0; x < DWIDTH; x += 2)
@@ -566,6 +614,7 @@ static void render(void)
 		dtext_opt(DWIDTH - 1, CHAT_Y0 + (nchat - 1) * LINE_H, C_BLACK,
 			C_WHITE, DTEXT_RIGHT, DTEXT_TOP, "v", -1);
 
+	dfont(old_font);
 	dupdate();
 }
 
@@ -586,7 +635,8 @@ static void show_help(void)
 {
 	static char const *lines[] = {
 		"CalcIA - aide  (1/2)",
-		"ALPHA/F2 abc ABC 123",
+		"ALPHA abc ABC 123",
+		"F2 zoom 100/80/60%",
 		"SHIFT: 1 car. alterne",
 		"EXE/F6 envoyer",
 		"DEL effacer AC ligne",
@@ -605,10 +655,10 @@ static void show_help(void)
 		"MENU menu principal",
 		NULL,
 	};
-	int page = 0;
-	while(page < 2) {
+	/* Pages are separated by NULL; the last one ends with NULL too */
+	int base = 0;
+	while(base < (int)(sizeof lines / sizeof lines[0])) {
 		dclear(C_WHITE);
-		int base = page * 9;
 		drect(0, 0, DWIDTH - 1, 7, C_BLACK);
 		dtext(1, 1, C_WHITE, lines[base]);
 		for(int i = 1; lines[base + i]; i++)
@@ -626,7 +676,8 @@ static void show_help(void)
 			}
 		} while(ev.type != KEYEV_DOWN);
 		if(ev.key == KEY_EXIT) break;
-		page++;
+		while(lines[base]) base++;
+		base++;
 	}
 }
 
@@ -763,6 +814,9 @@ static void handle_key_peer(int key)
 	case KEY_EXIT:
 		toggle_view();
 		break;
+	case KEY_F2:
+		next_zoom();
+		break;
 	case KEY_UP:
 		scroll_by(shift ? -5 : -1);
 		break;
@@ -804,10 +858,12 @@ static void handle_key(key_event_t ev)
 		shift = !shift;
 		return;
 	case KEY_ALPHA:
-	case KEY_F2:
 		mode = (mode + 1) % 3;
 		shift = false;
 		return;
+	case KEY_F2:
+		next_zoom();
+		break;
 	case KEY_EXE:
 	case KEY_F6:
 		send_question();

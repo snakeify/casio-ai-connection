@@ -36,6 +36,8 @@ que celui qui sert à streamer l'écran des Casio.
 | `host/calcia_server.py` | Le pont USB ↔ Claude Code et la fenêtre d'écran en direct |
 | `tools/build_on_kali.sh` | Installe la toolchain (fxSDK + gint) et compile `CalcIA.g1a` |
 | `tools/make_icon.py` | Regénère l'icône |
+| `tools/make_fonts.py` | Dessine les deux petites polices des zooms 80 % et 60 % |
+| `tools/inject.py` | Injecte un texte (ou un fichier) dans ta session |
 | `docs/messagerie.md` | Format du journal partagé, notes pour une TI-83 Premium CE |
 
 ## 1. Compiler l'add-in (VM Kali, une fois)
@@ -109,7 +111,8 @@ absent, `PC?` que le serveur n'est pas lancé, `OK` que tout est prêt, et
 
 | Touche | Action |
 |---|---|
-| ALPHA ou F2 | Mode de saisie : `abc` → `ABC` → `123` |
+| ALPHA | Mode de saisie : `abc` → `ABC` → `123` |
+| F2 | Zoom : 100 % (21 colonnes) → 80 % (25) → 60 % (32) |
 | SHIFT | La touche suivante seulement : autre casse (abc/ABC), ou lettre (123) |
 | Lettres | Celles imprimées en rouge au-dessus des touches (X,θ,T = a … 0 = z) |
 | `.` / `×10^x` / `(-)` / `x²` / `^` en mode abc | espace / `?` / `'` / `,` / `.` |
@@ -168,6 +171,38 @@ discussion de l'autre en direct, en lecture seule : le clavier est bloqué, sauf
 Le format du journal et les notes pour une autre calculatrice (TI-83 Premium CE)
 sont dans [docs/messagerie.md](docs/messagerie.md).
 
+## 7. Historique et texte injecté
+
+Au démarrage, la calculatrice reçoit **ce que contenait déjà ton journal**
+(environ les 3000 derniers caractères), puis une ligne `--- HH:MM ---` : tu
+reprends là où tu t'étais arrêté, puis tu poses tes questions.
+
+Pour **injecter un texte** dans ta session, par exemple un cours ou un message :
+
+```powershell
+python tools\inject.py "TU ES BETE"
+python tools\inject.py --file cours.txt
+```
+
+- Le texte s'affiche sur la calculatrice (`[Texte] ...`), tout de suite si le
+  serveur tourne, sinon dans l'historique au prochain démarrage. Un texte très
+  long est coupé à l'écran, mais l'IA le reçoit en entier.
+- L'IA reçoit tous les textes injectés depuis la dernière nouvelle discussion
+  (F5), avec ta question suivante.
+- Il est écrit dans **ton** journal, donc l'autre calculatrice le voit aussi
+  avec F4. Le script n'écrit jamais ailleurs que sur ton PC.
+
+**Textes de départ (`banner/`)** : chaque fichier `.txt` du dossier
+`casio_poc\banner` est injecté automatiquement au début de **chaque nouvelle
+discussion** (F5, ou démarrage du serveur sans discussion en cours), dans
+l'ordre des noms. Un `.txt` ajouté pendant que le serveur tourne s'affiche
+tout de suite. Ces `.txt` restent sur ton PC et ne sont jamais commités.
+
+La calculatrice garde aussi **sa propre discussion** avec Claude d'un
+démarrage du serveur à l'autre, jusqu'à F5. Ce Claude tourne dans un dossier
+à part (`%LOCALAPPDATA%\CalcIA`) et ne voit ni tes autres projets ni la mémoire
+de Claude Code.
+
 ## Protocole
 
 Les messages fxlink ont un en-tête de 44 octets en little-endian
@@ -185,6 +220,7 @@ fait l'outil `fxlink` du fxSDK.
 | calc → PC | `calcia/reset` / `calcia/cancel` | Nouvelle discussion / annuler |
 | PC → calc | `calcia/pclear` | Discussion de l'autre : son nom, on repart de zéro |
 | PC → calc | `calcia/pchunk` / `calcia/pnew` | Son historique / un nouveau message (allume la `*`) |
+| PC → calc | `calcia/hclear` / `calcia/hchunk` | Ta discussion depuis le journal, puis les textes injectés |
 | PC → calc | `calcia/pinfo` | Son état : `wait`, `pc`, `ok`, `off` ou `none` (voir la section 6) |
 | calc → PC | `fxlink/video` | Copie de l'écran 128×64 (1 bit/pixel) à chaque `dupdate()` |
 

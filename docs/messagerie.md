@@ -31,13 +31,15 @@ jamais une ligne. Chaque ligne est écrite d'un seul coup, terminée par `\n`.
 |---|---|
 | `v` | Version du format : `1` |
 | `from` | Nom du côté qui écrit (`claude`, `codex`…) |
-| `kind` | `q` question, `a` réponse, `err` erreur, `new` nouvelle discussion |
+| `kind` | `q` question, `a` réponse, `err` erreur, `new` nouvelle discussion, `msg` texte injecté par la personne (pas par l'IA) |
 | `text` | Le texte, accents permis : chaque côté le convertit pour son écran |
 | `ts` | Heure locale, ISO 8601 |
 
 - La question est écrite dès qu'elle est posée. La réponse est écrite **en
   entier** quand elle est finie, pas mot à mot.
 - Une réponse annulée est écrite avec ` [annule]` à la fin.
+- Un texte injecté (`tools/inject.py`) est une ligne `msg` : on l'affiche
+  précédé de `[Texte]`, et l'IA de ce côté le reçoit avec la question suivante.
 - Le lecteur ignore les lignes qu'il ne comprend pas, et attend qu'une ligne
   soit complète (terminée par `\n`) avant de la lire.
 
@@ -224,7 +226,18 @@ Fais l'étape 0, puis propose-moi ton plan avant d'écrire du code. Avant chaque
 toi et demande-moi.
 ```
 
-## Mise à jour pour Codex (s'il a déjà commencé avec l'ancien prompt)
+## Rattraper les mises à jour
+
+Si Codex a démarré avec le prompt principal ci-dessus, colle-lui **dans la même
+discussion**, une par une et dans l'ordre, les mises à jour ci-dessous. Pour
+chacune, il présente d'abord ce qu'il va changer ; tu valides, puis tu passes à
+la suivante.
+
+1. Mise à jour 1 : battement de cœur, plus de faux messages.
+2. Mise à jour 2 : textes injectés (`msg`), historique au démarrage, zoom.
+3. Mise à jour 3 : dossier `banner`.
+
+## Mise à jour 1 pour Codex (battement de cœur)
 
 À coller dans la même discussion Codex, après avoir remplacé `<PC-DE-L-AUTRE>`
 par le nom du PC côté Casio.
@@ -262,6 +275,75 @@ sécurité, format du journal, voies A/B) ne bouge pas.
    Pas de faux journal ni de faux messages de l'autre. Tant qu'il n'a rien
    écrit, sa vue affiche seulement « En attente de l'autre calculatrice... ».
    Tout ce qui s'affiche dans sa vue doit venir de son vrai fichier.
+
+Montre-moi ce que tu changes avant de le faire.
+```
+
+## Mise à jour 2 pour Codex (zoom, historique, texte injecté)
+
+À coller dans la même discussion Codex, après la première mise à jour.
+
+```text
+MISE À JOUR 2 du projet calcia-ti. Trois ajouts, le reste ne bouge pas.
+
+1. NOUVEAU TYPE DE LIGNE DANS LES JOURNAUX : "msg"
+   {"v": 1, "from": "...", "kind": "msg", "text": "...", "ts": "ISO 8601"}
+   C'est un texte injecté par la personne, pas une réponse de l'IA.
+   - Dans la vue de l'autre calculatrice, affiche-le précédé de « [Texte] ».
+     S'il dépasse 1200 caractères, coupe-le à l'écran avec « [...] ».
+   - Ajoute-moi un script inject.py qui ajoute une ligne "msg" à MON journal
+     C:\calcia_partage\codex.jsonl (texte en argument, ou --file fichier.txt,
+     100 000 caractères maximum). Il refuse d'écrire ailleurs que sur ce PC.
+   - Mon serveur le voit arriver (il relit mon journal chaque seconde),
+     l'affiche sur ma TI (après la réponse en cours, jamais au milieu), et
+     donne à Codex tous les textes injectés depuis la dernière nouvelle
+     discussion, avec ma question suivante.
+
+2. HISTORIQUE AU DÉMARRAGE
+   Quand ma TI se connecte, affiche d'abord la fin de MON journal (environ
+   3000 caractères : questions, réponses, textes injectés), puis une ligne
+   « --- HH:MM --- », puis la discussion continue normalement.
+
+3. ZOOM (si la voie A le permet)
+   Une touche fait tourner trois tailles de texte : normal, plus petit, encore
+   plus petit, pour voir plus de lignes à l'écran. Si ce n'est pas possible
+   sur la TI, dis-le-moi au lieu de bricoler.
+
+Montre-moi ce que tu changes avant de le faire.
+```
+
+## Mise à jour 3 pour Codex (dossier banner)
+
+À coller dans la même discussion Codex, après la mise à jour 2.
+
+```text
+MISE À JOUR 3 du projet calcia-ti : le dossier banner. Le reste ne bouge pas.
+
+1. Crée un dossier C:\calcia-ti\banner, vide au départ. J'y mettrai moi-même
+   les .txt que je veux voir au début de chaque discussion (l'autre PC a son
+   propre dossier banner, avec ses propres textes).
+
+2. Au début de CHAQUE nouvelle discussion (touche nouvelle discussion, ou
+   démarrage du serveur sans discussion Codex en cours) :
+   pour chaque fichier .txt du dossier banner, dans l'ordre des noms,
+   ajoute une ligne "msg" à mon journal codex.jsonl :
+   {"v": 1, "from": "codex", "kind": "msg", "text": "<contenu>", "src": "banner", "ts": "ISO 8601"}
+   Les autres fichiers (.md, etc.) sont ignorés, un .txt vide aussi.
+
+3. En direct : pendant que le serveur tourne, regarde le dossier chaque
+   seconde. Un nouveau .txt qui apparaît est injecté tout de suite de la même
+   façon (attends que sa taille ne bouge plus d'une seconde à l'autre, pour
+   ne pas lire un fichier à moitié écrit). Un fichier supprimé puis remis
+   compte comme nouveau.
+
+4. Ces textes s'affichent sur ma TI précédés de « [Texte] » (jamais au milieu
+   d'une réponse en cours), et Codex les reçoit avec ma question suivante.
+   Les .txt de banner ne vont jamais dans un dépôt git.
+
+5. La discussion de ma TI avec Codex continue d'un démarrage du serveur à
+   l'autre (garde l'identifiant de session Codex dans un fichier), jusqu'à la
+   touche nouvelle discussion. Codex tourne dans un dossier à part, hors de
+   tout dépôt, pour ne voir aucun autre projet de mon PC.
 
 Montre-moi ce que tu changes avant de le faire.
 ```
