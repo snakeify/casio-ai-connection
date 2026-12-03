@@ -236,6 +236,8 @@ la suivante.
 1. Mise à jour 1 : battement de cœur, plus de faux messages.
 2. Mise à jour 2 : textes injectés (`msg`), historique au démarrage, zoom.
 3. Mise à jour 3 : dossier `banner`.
+4. Mise à jour 4 : touche pour réafficher les bannières, bannières lues par
+   l'IA seulement sur demande, saisie gardée en quittant.
 
 ## Mise à jour 1 pour Codex (battement de cœur)
 
@@ -344,6 +346,41 @@ MISE À JOUR 3 du projet calcia-ti : le dossier banner. Le reste ne bouge pas.
    l'autre (garde l'identifiant de session Codex dans un fichier), jusqu'à la
    touche nouvelle discussion. Codex tourne dans un dossier à part, hors de
    tout dépôt, pour ne voir aucun autre projet de mon PC.
+
+Montre-moi ce que tu changes avant de le faire.
+```
+
+## Mise à jour 4 pour Codex (bannières à la demande, saisie gardée)
+
+À coller dans la même discussion Codex, après la mise à jour 3.
+
+```text
+MISE À JOUR 4 du projet calcia-ti. Trois changements, le reste ne bouge pas.
+
+1. LES BANNIÈRES NE SONT PLUS DONNÉES À CODEX (ceci remplace le point 4 de
+   la mise à jour 3)
+   - Les textes du dossier banner (lignes "msg" avec "src": "banner") sont
+     seulement AFFICHÉS sur ma TI, précédés de « [Texte] ».
+   - Codex ne les reçoit pas, SAUF si ma question parle de « bannière » ou
+     « banner » (accents et majuscules ignorés). Dans ce cas seulement,
+     relis le dossier banner tel qu'il est à ce moment-là et donne à Codex,
+     avec la question, le contenu de chaque .txt précédé de son nom de
+     fichier. S'il est vide, dis-lui que le dossier est vide.
+   - Les textes de inject.py (lignes "msg" SANS "src": "banner") restent
+     donnés à Codex avec la question suivante, comme avant.
+
+2. UNE TOUCHE POUR RÉAFFICHER LES BANNIÈRES
+   Choisis une touche libre de la TI. Elle demande au serveur de réinjecter
+   tous les .txt du dossier banner dans la discussion en cours, SANS en
+   commencer une nouvelle. Si le dossier est vide, affiche
+   « [Bannieres: dossier banner vide] ». La touche d'envoi reste la même.
+
+3. LA SAISIE EST GARDÉE QUAND JE QUITTE LE PROGRAMME
+   Si je quitte le programme de la TI en ayant commencé à taper une
+   question, la ligne en cours n'est pas perdue : quand je relance le
+   programme, elle revient dans la ligne de saisie (seulement si je n'ai
+   rien retapé entre-temps). Garde-la côté calculatrice si c'est possible
+   sans risque, sinon côté serveur.
 
 Montre-moi ce que tu changes avant de le faire.
 ```
