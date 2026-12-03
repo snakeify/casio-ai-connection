@@ -34,6 +34,7 @@ que celui qui sert à streamer l'écran des Casio.
 | `calc/src/main.c` | L'add-in : saisie au clavier, chat, envoi USB, stream de l'écran |
 | `calc/CMakeLists.txt`, `calc/assets-fx/icon.png` | Projet fxSDK et icône du menu |
 | `host/calcia_server.py` | Le pont USB ↔ Claude Code et la fenêtre d'écran en direct |
+| `host/system_prompt.md` | Les consignes de l'IA de la calculatrice (relues avant chaque question) |
 | `tools/build_on_kali.sh` | Installe la toolchain (fxSDK + gint) et compile `CalcIA.g1a` |
 | `tools/make_icon.py` | Regénère l'icône |
 | `tools/make_fonts.py` | Dessine les deux petites polices des zooms 80 % et 60 % |
@@ -97,6 +98,10 @@ Options :
 - `--no-viewer` : sans la fenêtre ;
 - `--console` : sans calculatrice, pour tester la partie IA dans le terminal
   avec un aperçu du rendu en 21 colonnes.
+
+Les consignes de l'IA sont dans `host\system_prompt.md` : modifie ce fichier,
+la question suivante en tient compte, sans relancer le serveur. S'il est absent
+ou vide, le serveur reprend ses consignes par défaut.
 
 Le serveur appelle `claude -p` sans aucun outil (`--tools ""`, pas de MCP). Ce
 que tape la calculatrice ne peut donc rien exécuter sur le PC. La conversation

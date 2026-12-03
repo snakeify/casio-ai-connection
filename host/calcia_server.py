@@ -51,6 +51,10 @@ FXLINK_VERSION = 0x00000100
 HEADER = struct.Struct("<III16s16s")   # version, size, transfer_size, app, type
 COLS = 21
 
+# The AI's instructions live in host/system_prompt.md, read again before each
+# question (edit it, the next question uses it). SYSTEM_PROMPT is only the
+# fallback when that file is missing or empty.
+SYSTEM_PROMPT_FILE = HERE / "system_prompt.md"
 SYSTEM_PROMPT = """\
 Tu es un assistant generaliste. On peut te poser des questions sur n'importe \
 quel sujet (informatique, reseau, machine learning, culture generale, maths...), \
@@ -69,6 +73,14 @@ Une liste courte avec des "- " est permise.
 accents, sans ponctuation, parfois avec des fautes. Devine l'intention.
 """
 DEFAULT_MODEL = "sonnet"
+
+
+def load_system_prompt() -> str:
+    try:
+        text = SYSTEM_PROMPT_FILE.read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        text = ""
+    return text or SYSTEM_PROMPT
 
 # ---------------------------------------------------------------------------
 # Text: Claude's Unicode/Markdown -> plain ASCII for the calculator font
@@ -207,13 +219,20 @@ class ClaudeChat:
         self.workdir = base / "CalcIA" / "claude_workdir"
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.prompt_file = self.workdir / "system_prompt.txt"
-        self.prompt_file.write_text(SYSTEM_PROMPT, encoding="utf-8")
+        self.write_prompt()
         # The calculator's own chat goes on across server restarts, until F5
         self.session_file = self.workdir / "session.txt"
         try:
             self.session_id = self.session_file.read_text(encoding="ascii").strip() or None
         except OSError:
             pass
+
+    def write_prompt(self) -> None:
+        """Copy host/system_prompt.md (or the fallback) for claude -p."""
+        prompt = load_system_prompt()
+        if prompt is SYSTEM_PROMPT:
+            print(f"[IA] {SYSTEM_PROMPT_FILE.name} absent ou vide: consignes par defaut")
+        self.prompt_file.write_text(prompt, encoding="utf-8")
 
     def save_session(self) -> None:
         try:
@@ -256,6 +275,7 @@ class ClaudeChat:
         return answer
 
     def _ask(self, question: str, on_text) -> str:
+        self.write_prompt()             # picks up edits of system_prompt.md
         cmd = [self.claude, "-p",
                "--output-format", "stream-json", "--verbose",
                "--include-partial-messages",
