@@ -238,6 +238,7 @@ la suivante.
 3. Mise à jour 3 : dossier `banner`.
 4. Mise à jour 4 : touche pour réafficher les bannières, bannières lues par
    l'IA seulement sur demande, saisie gardée en quittant.
+5. Mise à jour 5 : consignes de l'IA dans un fichier `system_prompt.md`.
 
 ## Mise à jour 1 pour Codex (battement de cœur)
 
@@ -381,6 +382,31 @@ MISE À JOUR 4 du projet calcia-ti. Trois changements, le reste ne bouge pas.
    programme, elle revient dans la ligne de saisie (seulement si je n'ai
    rien retapé entre-temps). Garde-la côté calculatrice si c'est possible
    sans risque, sinon côté serveur.
+
+Montre-moi ce que tu changes avant de le faire.
+```
+
+## Mise à jour 5 pour Codex (consignes dans un fichier)
+
+À coller dans la même discussion Codex, après la mise à jour 4.
+
+```text
+MISE À JOUR 5 du projet calcia-ti : les consignes de Codex dans un fichier.
+Le reste ne bouge pas.
+
+1. Mets les consignes que Codex reçoit pour répondre sur ma TI (réponses
+   courtes, ASCII, pas de Markdown, etc.) dans un fichier texte à part :
+   C:\calcia-ti\system_prompt.md, au lieu de les écrire dans le code.
+
+2. Le serveur relit ce fichier AVANT CHAQUE QUESTION : si je le modifie, la
+   question suivante en tient compte, sans relancer le serveur.
+
+3. Si le fichier est absent ou vide, le serveur reprend des consignes par
+   défaut écrites dans le code, et l'affiche dans son terminal. Codex ne doit
+   jamais se retrouver sans consignes.
+
+4. Ce fichier ne contient que des consignes : jamais de mot de passe, de clé
+   ou de chemin privé.
 
 Montre-moi ce que tu changes avant de le faire.
 ```
