@@ -16,7 +16,7 @@
                   calcia/pclear (other calculator: name, start over)
                   calcia/pchunk (its conversation so far)
                   calcia/pnew   (a new message of it)
-                  calcia/pinfo  ("ok" or "off": its journal is reachable)
+                  calcia/pinfo  (its state: wait, pc, ok, off or none)
 
    Keys
      ALPHA / F2   input mode: abc -> ABC -> 123
@@ -39,7 +39,7 @@
 #include <stdint.h>
 
 #define APP          "calcia"
-#define HELLO_TEXT   "CalcIA 1.1 Graph35+E II"
+#define HELLO_TEXT   "CalcIA 1.2 Graph35+E II"
 
 /* gint internal (src/usb/usb_private.h, exported by libgint): clears the
    state of every USB transfer. Used to drop a message stuck waiting for a PC
@@ -87,7 +87,13 @@ static struct convo *cur = &own;      /* The one on screen */
 /* The other calculator, as the PC describes it */
 #define PEER_NAME_MAX 10
 static char peer_name[PEER_NAME_MAX + 1] = "AUTRE";
-static bool peer_online = false;      /* The PC can read its journal */
+/* What the status bar says about it, from its PC's heartbeat:
+   wait  never seen yet        "attente"
+   pc    server on, no calc    "PC seul"
+   ok    server and calc on    "en ligne"
+   off   seen, now gone        "hors ligne"
+   none  no other calculator   "aucune" */
+static char const *peer_status = "attente";
 static bool peer_unread = false;      /* It wrote since we last looked */
 
 /* Word-wrapped view of the conversation on screen */
@@ -386,7 +392,16 @@ static void handle_message(usb_fxlink_header_t const *h)
 		if(cur != &peer) peer_unread = true;
 	}
 	else if(!strncmp(h->type, "pinfo", 16)) {
-		peer_online = (kept >= 2 && !strncmp(buf, "ok", 2));
+		static char const *states[][2] = {
+			{ "wait", "attente" }, { "pc", "PC seul" },
+			{ "ok", "en ligne" }, { "off", "hors ligne" },
+			{ "none", "aucune" },
+		};
+		for(int i = 0; i < 5; i++) {
+			int n = strlen(states[i][0]);
+			if(kept == n && !strncmp(buf, states[i][0], n))
+				peer_status = states[i][1];
+		}
 	}
 }
 
@@ -469,7 +484,7 @@ static void render(void)
 
 	if(!usb_is_open()) link = "USB?";
 	else if(!pc_ready) link = "PC?";
-	else if(cur == &peer) link = peer_online ? "lecture" : "hors ligne";
+	else if(cur == &peer) link = peer_status;
 	else if(busy) {
 		spin_str[3] = spin[(ticks / 3) & 3];
 		link = spin_str;
@@ -896,8 +911,7 @@ int main(void)
 		"Branche le cable et lance calcia_server.py sur le PC.\n"
 		"F1: aide  F4: l'autre calculatrice\n\n", -1);
 	convo_append(&peer,
-		"Ici: la discussion de l'autre calculatrice, en lecture "
-		"seule.\nRien pour l'instant.\n\n", -1);
+		"En attente de l'autre calculatrice...\n\n", -1);
 
 	dupdate_set_hook(GINT_CALL(video_hook));
 	usb_open(interfaces, GINT_CALL_NULL);

@@ -295,12 +295,30 @@ class ClaudeChat:
 # One JSON object per line, UTF-8:
 #   {"v": 1, "from": "claude", "kind": "q", "text": "...", "ts": "..."}
 # kind: q (question), a (answer), err (error), new (new chat).
+#
+# Next to it, <share>/<me>.alive is the heartbeat: rewritten every
+# HEARTBEAT_EVERY seconds while the server runs,
+#   {"v": 1, "from": "claude", "seq": 42, "calc": true, "stopped": false, "ts": "..."}
+# calc: this PC's calculator is connected; stopped: the server was closed.
+# The reader only trusts a heartbeat that it saw change recently (by its own
+# clock), so the two PCs' clocks do not need to agree.
 # ---------------------------------------------------------------------------
 
 JOURNAL_VERSION = 1
 PEER_KEEP = 2800        # characters of the other chat sent to the calculator
+HEARTBEAT_EVERY = 5     # seconds between two heartbeats
+HEARTBEAT_LOST = 20     # no change for this long: the other side is gone
 NO_PEER_TEXT = ("Pas d'autre calculatrice: lance le serveur du PC avec "
                 "--peer <journal de l'autre>.\n\n")
+WAITING_TEXT = "En attente de l'autre calculatrice...\n\n"
+
+# State of the other side, as sent to the calculator (calcia/pinfo)
+PEER_STATES = {
+    "wait": "en attente (jamais vue)",
+    "pc": "serveur allume, calculatrice pas branchee",
+    "ok": "en ligne",
+    "off": "deconnectee",
+}
 
 
 class Journal:
@@ -322,6 +340,40 @@ class Journal:
                     f.write(line)
             except OSError as exc:
                 print(f"[journal] ecriture impossible: {exc}", file=sys.stderr)
+
+
+class Heartbeat:
+    """Rewrites <share>/<me>.alive every few seconds, so that the other side
+    knows this server runs and whether its calculator is connected."""
+
+    def __init__(self, path: Path, me: str) -> None:
+        self.path = path
+        self.me = me
+        self.calc_connected = lambda: False
+        self.seq = 0
+        self.running = True
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    def write(self, stopped: bool = False) -> None:
+        self.seq += 1
+        beat = {"v": JOURNAL_VERSION, "from": self.me, "seq": self.seq,
+                "calc": bool(self.calc_connected()), "stopped": stopped,
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        try:
+            with open(self.path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(beat) + "\n")
+        except OSError:
+            pass                    # the next beat will try again
+
+    def run(self) -> None:
+        while self.running:
+            self.write()
+            time.sleep(HEARTBEAT_EVERY)
+
+    def stop(self) -> None:
+        """Tell the other side right away that this server is closing."""
+        self.running = False
+        self.write(stopped=True)
 
 
 def format_entry(entry: dict) -> str:
@@ -350,21 +402,26 @@ def keep_tail(text: str, limit: int) -> str:
 
 
 class PeerWatcher:
-    """Follows the other PC's journal, read only: the file is opened in read
-    mode and never written to.
+    """Follows the other PC's journal and heartbeat, read only: both files
+    are opened in read mode and never written to.
 
     on_new(entries, calc_text, initial) is called, with the lock held, for
-    each batch of new entries (initial: what the file held when first read);
-    on_state(online) when the file becomes reachable or not."""
+    each batch of new entries (initial: what the journal held when first
+    read); on_state(state) when the other side changes state (PEER_STATES)."""
 
     def __init__(self, path: str, name: str, on_new, on_state) -> None:
         self.path = path
+        self.alive_path = str(Path(path).with_suffix(".alive"))
         self.name = name
         self.on_new = on_new
         self.on_state = on_state
         self.lock = threading.Lock()
         self.text = ""              # Last PEER_KEEP characters, calculator text
-        self.online: bool | None = None
+        self.state = "wait"
+        self.seen_alive = False     # It was online at least once
+        self.last_beat: bytes | None = None
+        self.beat_at = 0.0          # When the heartbeat last changed (our clock)
+        self.beat: dict = {}
         self.offset = 0
         self.partial = b""
         self.initial = True
@@ -378,6 +435,41 @@ class PeerWatcher:
             time.sleep(1)
 
     def poll(self) -> None:
+        self.poll_heartbeat()
+        self.poll_journal()
+
+    def poll_heartbeat(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        try:
+            with open(self.alive_path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            raw = None
+        if raw is not None and raw != self.last_beat:
+            try:
+                beat = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                beat = None                 # caught mid-write: next time
+            if isinstance(beat, dict):
+                # The first read is only a reference: an old file left by a
+                # server that died must not look alive
+                if self.last_beat is not None:
+                    self.beat_at = now
+                self.last_beat, self.beat = raw, beat
+
+        fresh = (self.beat_at > 0 and now - self.beat_at < HEARTBEAT_LOST
+                 and not self.beat.get("stopped"))
+        if fresh:
+            state = "ok" if self.beat.get("calc") else "pc"
+            self.seen_alive = True
+        else:
+            state = "off" if self.seen_alive else "wait"
+        if state != self.state:
+            with self.lock:
+                self.state = state
+                self.on_state(state)
+
+    def poll_journal(self) -> None:
         try:
             size = os.path.getsize(self.path)
             data = b""
@@ -390,14 +482,8 @@ class PeerWatcher:
                     f.seek(self.offset)
                     data = f.read(size - self.offset)
                 self.offset += len(data)
-            online = True
         except OSError:
-            data, online = b"", False
-        if online != self.online:
-            self.online = online
-            self.on_state(online)
-        if not online:
-            return
+            return                          # no journal yet, or unreachable
         initial, self.initial = self.initial, False
         if not data:
             return
@@ -708,17 +794,18 @@ class Bridge:
             if self.peer is None:
                 link.send("pclear", b"")
                 link.send("pchunk", NO_PEER_TEXT.encode("ascii"))
-                link.send("pinfo", b"off")
+                link.send("pinfo", b"none")
                 return
             with self.peer.lock:
                 name = self.peer.name.upper()[:10].encode("ascii", "replace")
                 link.send("pclear", name)
                 data = self.peer.text.encode("ascii", "replace")
                 if not data:
-                    data = b"Rien pour l'instant.\n\n"
+                    data = (WAITING_TEXT if self.peer.state == "wait"
+                            else "Pas encore de message.\n\n").encode("ascii")
                 for i in range(0, len(data), 400):
                     link.send("pchunk", data[i:i + 400])
-                link.send("pinfo", b"ok" if self.peer.online else b"off")
+                link.send("pinfo", self.peer.state.encode("ascii"))
                 self.peer_synced = True
         except Exception as exc:
             self.log(f"[USB] envoi de l'autre discussion impossible: {exc}")
@@ -743,12 +830,12 @@ class Bridge:
         except Exception as exc:
             self.log(f"[USB] message de {name} non transmis: {exc}")
 
-    def on_peer_state(self, online: bool) -> None:
-        name = self.peer.name.upper()
-        self.log(f"[{name}] journal {'joignable' if online else 'injoignable'}: {self.peer.path}")
+    def on_peer_state(self, state: str) -> None:
+        """Called with the peer lock held."""
+        self.log(f"[{self.peer.name.upper()}] {PEER_STATES[state]}")
         if self.peer_synced:
             try:
-                self.link.send("pinfo", b"ok" if online else b"off")
+                self.link.send("pinfo", state.encode("ascii"))
             except Exception:
                 pass
 
@@ -937,8 +1024,7 @@ def console(chat: ClaudeChat, journal: Journal | None, peer: PeerWatcher | None)
                     print(text.rstrip("\n"), flush=True)
 
         peer.on_new = on_new
-        peer.on_state = lambda online: print(
-            f"[{name}] journal {'joignable' if online else 'injoignable'}: {peer.path}")
+        peer.on_state = lambda state: print(f"[{name}] {PEER_STATES[state]}")
         threading.Thread(target=peer.run, daemon=True).start()
 
     print("Mode console: tape une question comme sur la calculatrice "
@@ -1008,9 +1094,10 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-    journal = None
+    journal = heartbeat = None
     if not args.no_journal:
         journal = Journal(Path(args.share) / f"{args.me}.jsonl", args.me)
+        heartbeat = Heartbeat(Path(args.share) / f"{args.me}.alive", args.me)
         print(f"Journal: {journal.path}")
     peer = None
     if args.peer:
@@ -1020,12 +1107,20 @@ def main() -> None:
                            on_new=lambda *a: None, on_state=lambda *a: None)
 
     chat = ClaudeChat(args.claude or find_claude(), args.model, args.effort)
+    if heartbeat:
+        threading.Thread(target=heartbeat.run, daemon=True).start()
     if args.console:
-        console(chat, journal, peer)
+        try:
+            console(chat, journal, peer)
+        finally:
+            if heartbeat:
+                heartbeat.stop()
         return
 
     events: queue.Queue | None = None if args.no_viewer else queue.Queue()
     bridge = Bridge(chat, events, journal, peer)
+    if heartbeat:
+        heartbeat.calc_connected = lambda: bridge.calc_said_hello
     if peer:
         threading.Thread(target=peer.run, daemon=True).start()
     threading.Thread(target=bridge.usb_loop, daemon=True).start()
@@ -1040,6 +1135,8 @@ def main() -> None:
         pass
     finally:
         chat.cancel()
+        if heartbeat:
+            heartbeat.stop()
 
 
 if __name__ == "__main__":

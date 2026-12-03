@@ -36,7 +36,6 @@ que celui qui sert à streamer l'écran des Casio.
 | `host/calcia_server.py` | Le pont USB ↔ Claude Code et la fenêtre d'écran en direct |
 | `tools/build_on_kali.sh` | Installe la toolchain (fxSDK + gint) et compile `CalcIA.g1a` |
 | `tools/make_icon.py` | Regénère l'icône |
-| `tools/fake_peer.py` | Faux journal de « l'autre calculatrice », pour tester F4 seul |
 | `docs/messagerie.md` | Format du journal partagé, notes pour une TI-83 Premium CE |
 
 ## 1. Compiler l'add-in (VM Kali, une fois)
@@ -148,12 +147,20 @@ discussion de l'autre en direct, en lecture seule : le clavier est bloqué, sauf
   python host\calcia_server.py --peer \\PC-DE-L-AUTRE\partage\codex.jsonl
   ```
 
-- Pour tester seul, un faux « Codex » écrit quelques messages :
+- Chaque serveur réécrit aussi `<nom>.alive` toutes les 5 secondes (son
+  « battement de cœur »). Dans la vue F4, la barre du haut dit donc vraiment
+  où en est l'autre :
 
-  ```powershell
-  python tools\fake_peer.py partage\codex.jsonl
-  python host\calcia_server.py --peer partage\codex.jsonl
-  ```
+  | Affichage | Signification |
+  |---|---|
+  | `attente` | Jamais vu : son serveur n'a pas encore démarré |
+  | `PC seul` | Son serveur tourne, mais sa calculatrice n'est pas branchée |
+  | `en ligne` | Son serveur et sa calculatrice sont connectés |
+  | `hors ligne` | Il était là, puis plus rien depuis 20 s (ou il a fermé son serveur) |
+  | `aucune` | Ton serveur n'a pas d'option `--peer` |
+
+  Le battement de cœur ne dépend pas de l'heure des PC : un vieux fichier laissé
+  par un serveur arrêté ne compte jamais comme « en ligne ».
 
 - Partage réseau Windows : donne à l'autre un accès en **lecture** seulement.
   Chacun n'écrit que chez soi, donc personne n'a besoin d'écrire chez l'autre.
@@ -178,7 +185,7 @@ fait l'outil `fxlink` du fxSDK.
 | calc → PC | `calcia/reset` / `calcia/cancel` | Nouvelle discussion / annuler |
 | PC → calc | `calcia/pclear` | Discussion de l'autre : son nom, on repart de zéro |
 | PC → calc | `calcia/pchunk` / `calcia/pnew` | Son historique / un nouveau message (allume la `*`) |
-| PC → calc | `calcia/pinfo` | `ok` ou `off` : son journal est joignable ou non |
+| PC → calc | `calcia/pinfo` | Son état : `wait`, `pc`, `ok`, `off` ou `none` (voir la section 6) |
 | calc → PC | `fxlink/video` | Copie de l'écran 128×64 (1 bit/pixel) à chaque `dupdate()` |
 
 La calculatrice n'envoie rien tant que le PC ne lui a pas dit `hello`. Chaque

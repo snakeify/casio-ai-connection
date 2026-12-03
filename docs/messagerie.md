@@ -47,7 +47,29 @@ Côté Casio, tout est déjà fait dans `host/calcia_server.py` :
 python host\calcia_server.py --me claude --peer \\PC-DE-L-AUTRE\partage\codex.jsonl
 ```
 
-`tools/fake_peer.py` écrit un faux journal pour tester sans l'autre PC.
+## Le battement de cœur (`<nom>.alive`)
+
+À côté du journal, chaque serveur **réécrit** toutes les 5 secondes un petit
+fichier `<nom>.alive` (par exemple `codex.alive`), d'une seule ligne :
+
+```json
+{"v": 1, "from": "codex", "seq": 42, "calc": true, "stopped": false, "ts": "2026-12-03T10:25:00"}
+```
+
+| Champ | Contenu |
+|---|---|
+| `seq` | Compteur augmenté à chaque battement |
+| `calc` | `true` si la calculatrice de ce côté est connectée |
+| `stopped` | `true` dans le dernier battement, écrit quand le serveur se ferme |
+
+Le lecteur ne regarde pas l'heure écrite dans le fichier, car les deux PC n'ont
+pas forcément la même. Il regarde **si le fichier a changé** : s'il a changé
+depuis moins de 20 secondes, l'autre est vivant. La première lecture sert
+seulement de référence, pour qu'un vieux fichier laissé par un serveur arrêté
+ne passe jamais pour « en ligne ».
+
+État affiché sur la calculatrice : `attente` (jamais vu), `PC seul` (serveur
+sans calculatrice), `en ligne`, `hors ligne` (vu, puis plus rien).
 
 ## Côté TI-83 Premium CE Edition Python
 
@@ -168,11 +190,23 @@ LE SERVEUR (Windows, Python)
   ci-dessous). Ce dossier est hors de tout dépôt git ; je le partagerai sur le
   réseau en lecture seule.
 - Lis, sans jamais y écrire, le journal de l'autre calculatrice :
-  \\<PC-DE-L-AUTRE>\casio_poc\partage\claude.jsonl, toutes les secondes. S'il
-  est injoignable, affiche « hors ligne » et réessaie. Envoie ses messages à la
-  calculatrice pour la vue en lecture seule.
-- Un mode test sans calculatrice (--console), et un faux journal pour tester la
-  vue de l'autre.
+  \\<PC-DE-L-AUTRE>\casio_poc\partage\claude.jsonl, toutes les secondes, et
+  envoie ses messages à la calculatrice pour la vue en lecture seule.
+- Battement de cœur : toutes les 5 secondes, réécris en entier
+  C:\calcia_partage\codex.alive avec une seule ligne
+  {"v": 1, "from": "codex", "seq": N, "calc": true|false, "stopped": false, "ts": "ISO 8601"}
+  (seq augmente à chaque fois ; calc = ma calculatrice est connectée). En
+  fermant le serveur, écris-le une dernière fois avec "stopped": true.
+- Lis aussi le sien : \\<PC-DE-L-AUTRE>\casio_poc\partage\claude.alive. Ne te
+  fie pas à son heure (nos horloges diffèrent) : l'autre est vivant si le
+  fichier a CHANGÉ depuis moins de 20 secondes (la toute première lecture sert
+  seulement de référence). Affiche son état UNIQUEMENT dans la vue de l'autre
+  (jamais dans ma propre discussion) :
+  « attente » (jamais vu), « PC seul » (calc à false), « en ligne », « hors
+  ligne » (vu puis plus rien, ou stopped).
+- Un mode test sans calculatrice (--console). Pas de faux messages : la vue de
+  l'autre montre « En attente de l'autre calculatrice... » tant qu'il n'est pas
+  là.
 
 FORMAT DU JOURNAL (commun avec l'autre calculatrice, à respecter exactement)
 JSON Lines UTF-8, une ligne par message, ajout en fin de fichier uniquement,
@@ -188,4 +222,46 @@ POUR COMMENCER
 Fais l'étape 0, puis propose-moi ton plan avant d'écrire du code. Avant chaque
 étape risquée (installation, transfert sur la calculatrice, jailbreak), arrête-
 toi et demande-moi.
+```
+
+## Mise à jour pour Codex (s'il a déjà commencé avec l'ancien prompt)
+
+À coller dans la même discussion Codex, après avoir remplacé `<PC-DE-L-AUTRE>`
+par le nom du PC côté Casio.
+
+```text
+MISE À JOUR du projet calcia-ti. Deux changements, tout le reste (règles de
+sécurité, format du journal, voies A/B) ne bouge pas.
+
+1. NOUVEAU : LE BATTEMENT DE CŒUR (savoir si l'autre est vraiment là)
+   - Toutes les 5 secondes, réécris en entier C:\calcia_partage\codex.alive,
+     une seule ligne :
+     {"v": 1, "from": "codex", "seq": N, "calc": true|false, "stopped": false, "ts": "ISO 8601"}
+     seq augmente de 1 à chaque fois. calc = true si ma TI est connectée au
+     serveur, false sinon.
+   - Quand le serveur se ferme (même par Ctrl+C), écris-le une dernière fois
+     avec "stopped": true.
+   - Lis celui de l'autre, sans jamais y écrire :
+     \<PC-DE-L-AUTRE>\casio_poc\partage\claude.alive
+   - Ne te fie PAS à son champ ts : nos deux horloges ne sont pas réglées
+     pareil. L'autre est vivant si le CONTENU du fichier a changé depuis moins
+     de 20 secondes, mesuré avec ton horloge à toi. La toute première lecture
+     sert seulement de référence : un vieux fichier laissé par un serveur
+     planté ne doit jamais afficher « en ligne ».
+   - États à afficher, UNIQUEMENT dans la vue de l'autre calculatrice (jamais
+     dans ma propre discussion) :
+       attente    : jamais vu (fichier absent ou jamais changé)
+       PC seul    : vivant, calc = false
+       en ligne   : vivant, calc = true
+       hors ligne : il était vivant, puis plus de changement depuis 20 s,
+                    ou "stopped": true
+   - Dans ma propre discussion, seul un petit signe indique qu'il a écrit un
+     nouveau message.
+
+2. SUPPRIMÉ : AUCUN FAUX MESSAGE DE TEST
+   Pas de faux journal ni de faux messages de l'autre. Tant qu'il n'a rien
+   écrit, sa vue affiche seulement « En attente de l'autre calculatrice... ».
+   Tout ce qui s'affiche dans sa vue doit venir de son vrai fichier.
+
+Montre-moi ce que tu changes avant de le faire.
 ```
