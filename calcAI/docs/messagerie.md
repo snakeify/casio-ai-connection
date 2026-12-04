@@ -111,7 +111,7 @@ calculatrice.
 ## Deux partages réseau, en lecture seule
 
 ```
- PC Claude : casio_poc\partage\claude.jsonl  ── lu par ──►  serveur Codex ──USB──► TI
+ PC Claude : casio_poc\calcAI\partage\claude.jsonl  ── lu par ──►  serveur Codex ──USB──► TI
  PC Codex  : C:\calcia_partage\codex.jsonl   ── lu par ──►  serveur Claude ──USB──► Casio
 ```
 
@@ -192,14 +192,14 @@ LE SERVEUR (Windows, Python)
   ci-dessous). Ce dossier est hors de tout dépôt git ; je le partagerai sur le
   réseau en lecture seule.
 - Lis, sans jamais y écrire, le journal de l'autre calculatrice :
-  \\<PC-DE-L-AUTRE>\casio_poc\partage\claude.jsonl, toutes les secondes, et
+  \\<PC-DE-L-AUTRE>\casio_poc\calcAI\partage\claude.jsonl, toutes les secondes, et
   envoie ses messages à la calculatrice pour la vue en lecture seule.
 - Battement de cœur : toutes les 5 secondes, réécris en entier
   C:\calcia_partage\codex.alive avec une seule ligne
   {"v": 1, "from": "codex", "seq": N, "calc": true|false, "stopped": false, "ts": "ISO 8601"}
   (seq augmente à chaque fois ; calc = ma calculatrice est connectée). En
   fermant le serveur, écris-le une dernière fois avec "stopped": true.
-- Lis aussi le sien : \\<PC-DE-L-AUTRE>\casio_poc\partage\claude.alive. Ne te
+- Lis aussi le sien : \\<PC-DE-L-AUTRE>\casio_poc\calcAI\partage\claude.alive. Ne te
   fie pas à son heure (nos horloges diffèrent) : l'autre est vivant si le
   fichier a CHANGÉ depuis moins de 20 secondes (la toute première lecture sert
   seulement de référence). Affiche son état UNIQUEMENT dans la vue de l'autre
@@ -239,6 +239,7 @@ la suivante.
 4. Mise à jour 4 : touche pour réafficher les bannières, bannières lues par
    l'IA seulement sur demande, saisie gardée en quittant.
 5. Mise à jour 5 : consignes de l'IA dans un fichier `system_prompt.md`.
+6. Mise à jour 6 : mon journal a changé de dossier (`calcAI\partage`).
 
 ## Mise à jour 1 pour Codex (battement de cœur)
 
@@ -258,7 +259,7 @@ sécurité, format du journal, voies A/B) ne bouge pas.
    - Quand le serveur se ferme (même par Ctrl+C), écris-le une dernière fois
      avec "stopped": true.
    - Lis celui de l'autre, sans jamais y écrire :
-     \<PC-DE-L-AUTRE>\casio_poc\partage\claude.alive
+     \<PC-DE-L-AUTRE>\casio_poc\calcAI\partage\claude.alive
    - Ne te fie PAS à son champ ts : nos deux horloges ne sont pas réglées
      pareil. L'autre est vivant si le CONTENU du fichier a changé depuis moins
      de 20 secondes, mesuré avec ton horloge à toi. La toute première lecture
@@ -407,6 +408,29 @@ Le reste ne bouge pas.
 
 4. Ce fichier ne contient que des consignes : jamais de mot de passe, de clé
    ou de chemin privé.
+
+Montre-moi ce que tu changes avant de le faire.
+```
+
+## Mise à jour 6 pour Codex (nouveau chemin du journal)
+
+À coller dans la même discussion Codex, après la mise à jour 5.
+
+```text
+MISE À JOUR 6 du projet calcia-ti : le journal de l'autre PC a changé de
+dossier. Rien d'autre ne bouge.
+
+1. Le journal et le battement de cœur de l'autre côté sont maintenant dans un
+   sous-dossier calcAI :
+     \\<PC-DE-L-AUTRE>\casio_poc\calcAI\partage\claude.jsonl
+     \\<PC-DE-L-AUTRE>\casio_poc\calcAI\partage\claude.alive
+   (avant : \\<PC-DE-L-AUTRE>\casio_poc\partage\...). Mets à jour ce chemin
+   là où le serveur le lit (option, config ou commande de lancement).
+
+2. Toujours en lecture seule : n'écris jamais sur ce partage.
+
+3. Si le fichier est introuvable, le serveur l'affiche dans son terminal et
+   continue d'attendre, comme avant.
 
 Montre-moi ce que tu changes avant de le faire.
 ```
